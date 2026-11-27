@@ -100,7 +100,7 @@ export default [
 	}),
 	// this can actually throw if its enabled in the csp, we dont emulate csp in scramjet
 	// https://developer.mozilla.org/en-US/docs/Web/API/TrustedTypePolicyFactory/createPolicy#exceptions
-	/* 
+	/*
 	basicTest({
 		name: "trustedtypes-policy-duplicate-name-throws",
 		js: `
@@ -139,7 +139,7 @@ export default [
 			assert(threw, "policy.createScriptURL without callback must throw TypeError");
 		`,
 	}),
-	
+
 	basicTest({
 		name: "trustedtypes-policy-callback-receives-original-input",
 		js: `

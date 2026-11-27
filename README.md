@@ -14,6 +14,10 @@
 Scramjet is an experimental interception-based web proxy designed to evade internet censorship and bypass arbitrary browser restrictions.<br><br>
 Scramjet allows you to sandbox arbitrary web content, bypass CORS restrictions on loading websites, and instrument and debug websites inside the browser itself. This is accomplished through a combination of interception, rewriting, and sandboxing techniques. You can learn more about the technical details <a href="https://developer.puter.com/blog/how-I-ported-the-web-to-the-web/"><strong>here</strong></a>.<br><br>
 
+<div align="center">
+ <a href="https://github.com/MercuryWorkshop/scramjet/wiki">Documentation</a> | <a href="https://scramjet.mercurywork.shop">Playground</a> | <a href="https://discord.gg/tmApqGqfX2">Discord</a>
+</div>
+
 ## Supported Sites
 
 Some of the popular websites that Scramjet supports include:
@@ -42,17 +46,16 @@ Some of the popular websites that Scramjet supports include:
 #### Building
 
 - Clone the repository with `git clone --recursive https://github.com/MercuryWorkshop/scramjet`
-- Install the dependencies with `pnpm i`
-- Change directories with `cd packages/core`
-- Build the rewriter with `pnpm rewriter:build`
-- Build Scramjet with `pnpm build`
+- Build everything with `./cv build` (`.\cv.ps1` on Windows). It installs the
+  dependencies, offers to install the rust tools above through cargo, and
+  only rebuilds what changed. `./cv build wasm` builds just the rewriter.
 
 ### Running Scramjet Locally
 
 You can run the Scramjet dev server when running this command at the root
 
 ```sh
-pnpm dev
+./cv dev
 ```
 
 The demo page for scramjet should now be running at <http://localhost:4141> and should rebuild upon a file being changed (excluding the rewriter).

@@ -6,7 +6,8 @@ use oxc::{
 	ast::ast::{
 		AssignmentExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
 		AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingPattern,
-		BindingPatternKind, BindingProperty, CallExpression, ComputedMemberExpression,
+		BindingPatternKind, BindingProperty, CallExpression, ChainElement, ComputedMemberExpression,
+		WithStatement,
 		DebuggerStatement, ExportAllDeclaration, ExportNamedDeclaration, Expression, ForStatement,
 		ForStatementInit, ForStatementLeft, FormalParameter, FunctionBody, IdentifierReference,
 		ImportDeclaration, ImportExpression, MemberExpression, MetaProperty, NewExpression,
@@ -20,10 +21,44 @@ use oxc::{
 };
 
 use crate::{
-	cfg::{Config, Flags, UrlRewriter},
-	changes::JsChanges,
-	rewrite::rewrite,
+	cfg::{Config, Flags, IncumbencyMode, UrlRewriter}, changes::{CallReceiver, JsChanges}, rewrite::rewrite,
 };
+
+/// Whether evaluating `expr` can short circuit the optional chain it is part of: a `?.` anywhere in it that is
+/// not behind parentheses, which end a chain.
+fn short_circuits(expr: &Expression) -> bool {
+	match expr {
+		Expression::StaticMemberExpression(m) => m.optional || short_circuits(&m.object),
+		Expression::ComputedMemberExpression(c) => c.optional || short_circuits(&c.object),
+		Expression::PrivateFieldExpression(p) => p.optional || short_circuits(&p.object),
+		Expression::CallExpression(c) => c.optional || short_circuits(&c.callee),
+		_ => false,
+	}
+}
+
+/// Whether `lazystamp` records the realm for a call to `callee`: one that names `postMessage` as it is written.
+/// That is the whole of what makes it lazy - a computed key only counts when it is a literal spelling the name.
+fn names_post_message(callee: &Expression) -> bool {
+	let is_name = |key: &Expression| match key.get_inner_expression() {
+		Expression::StringLiteral(s) => s.value == "postMessage",
+		Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+			t.quasis.first().and_then(|q| q.value.cooked.as_ref()).is_some_and(|c| c == "postMessage")
+		}
+		_ => false,
+	};
+
+	match callee.get_inner_expression() {
+		Expression::Identifier(s) => s.name == "postMessage",
+		Expression::StaticMemberExpression(m) => m.property.name == "postMessage",
+		Expression::ComputedMemberExpression(c) => is_name(&c.expression),
+		Expression::ChainExpression(chain) => match &chain.expression {
+			ChainElement::StaticMemberExpression(m) => m.property.name == "postMessage",
+			ChainElement::ComputedMemberExpression(c) => is_name(&c.expression),
+			_ => false,
+		},
+		_ => false,
+	}
+}
 
 // required stub markers
 macro_rules! audit_skip { ($($t:tt)*) => {}; }
@@ -46,6 +81,12 @@ where
 	pub config: &'data Config,
 	pub rewriter: &'data E,
 	pub flags: Flags,
+
+	/// how many `with` bodies the visitor is inside, where a bare `f()` may be called with the `with` object as
+	/// its receiver - which is not known until it runs
+	pub with_depth: u32,
+	/// the members a stamped call has split into a receiver and a lookup, whose links its own rewrite owns
+	pub split_members: std::vec::Vec<Span>,
 }
 
 impl<'data, E> Visitor<'_, 'data, E>
@@ -73,6 +114,35 @@ where
 		if UNSAFE_GLOBALS.contains(&name.as_str()) {
 			self.jschanges.add(rewrite!(span, WrapFn { enclose: true }));
 		}
+	}
+
+	/// Whether `call` is rewritten into a `callfn` call - which takes it out of any chain it is part of.
+	fn stamps(&self, call: &CallExpression) -> bool {
+		let should_stamp = match &self.flags.incumbency {
+			IncumbencyMode::Stamp => true,
+			IncumbencyMode::LazyStamp => names_post_message(&call.callee),
+			_ => false,
+		};
+		if !should_stamp {
+			return false;
+		}
+
+		match call.callee.get_inner_expression() {
+			// a direct eval is rewritten as one
+			Expression::Identifier(s) if s.name == "eval" && !call.optional => false,
+			Expression::Identifier(_) => self.with_depth == 0,
+			Expression::Super(_) | Expression::PrivateFieldExpression(_) => false,
+			Expression::ChainExpression(c) => !matches!(c.expression, ChainElement::PrivateFieldExpression(_)),
+			_ => true,
+		}
+	}
+
+	/// Whether `object` is a stamped call that can short circuit. Its rewrite ends the chain it was part of, so the
+	/// link after it has to short circuit on its own: when the call evaluates to `undefined`, so does the rest of
+	/// the chain. That also happens if the call itself returns null or undefined, where the chain would have gone
+	/// on and thrown
+	fn short_circuited_call(&self, object: &Expression) -> bool {
+		matches!(object, Expression::CallExpression(c) if self.stamps(c)) && short_circuits(object)
 	}
 
 	fn handle_computed_member_expression(&mut self, it: &ComputedMemberExpression<'data>) {
@@ -168,9 +238,9 @@ where
 						}
 
 						// this is really annoying, we have to list out all the things that *aren't* expressions, you can't just check if it is one
-						// otherwise { 0:location } rewrites to { scramjet$prop(0):location } which is obviously invalid syntax 
+						// otherwise { 0:location } rewrites to { scramjet$prop(0):location } which is obviously invalid syntax
 						PropertyKey::NumericLiteral(_) | PropertyKey::RegExpLiteral(_) | PropertyKey::BigIntLiteral(_) | PropertyKey::PrivateIdentifier(_) => {}
-						
+
 						_ => {
 							// { ["location"]: x } = self;
 							self.jschanges.add(rewrite!(p.name.span(), WrapProperty));
@@ -399,6 +469,25 @@ where
 		}
 	}
 
+	/// `expression` is an arrow function's `=> x` body, which is a statement
+	/// list only in the AST: its one statement is an expression in the source,
+	/// and a `;` in front of it would not parse.
+	fn function_body(&mut self, it: &FunctionBody<'data>, expression: bool) {
+		// tag function for use in sourcemaps
+		if self.flags.do_sourcemaps {
+			self.jschanges
+				.add(rewrite!(Span::new(it.span.start, it.span.start), SourceTag));
+		}
+
+		if expression {
+			for stmt in &it.statements {
+				self.visit_statement(stmt);
+			}
+		} else {
+			walk::walk_function_body(self, it);
+		}
+	}
+
 	fn handle_for_of_in(&mut self, left: &ForStatementLeft<'data>, right: &Expression<'data>, body: &Statement<'data>) {
     	let mut restids: Vec<Atom<'data>> = Vec::new();
 		let mut location_assigned: bool = false;
@@ -439,6 +528,11 @@ where
 			declare_local_location = false;
 		}
 
+		walk::walk_expression(self, &right);
+		walk::walk_statement(self, &body);
+
+		// after the body's own rewrites, so that the brace closing a wrapped body lands past whatever the body's
+		// last expression closes with at the same offset
 		if location_assigned || restids.len() > 0 {
 			match &body {
 				Statement::BlockStatement(b) => {
@@ -471,12 +565,6 @@ where
 				}
 			}
 		}
-		walk::walk_expression(self, &right);
-		walk::walk_statement(self, &body);
-	}
-
-	fn scramitize(&mut self, span: Span) {
-		self.jschanges.add(rewrite!(span, Scramitize));
 	}
 }
 
@@ -517,19 +605,18 @@ where
 
 	#[coverage_checked(MemberExpression)]
 	fn visit_member_expression(&mut self, it: &MemberExpression<'data>) {
+		if !it.optional() && !self.split_members.contains(&it.span()) && self.short_circuited_call(it.object()) {
+			let object_end = it.object().span().end;
+			let (end, opener) = match &it {
+				MemberExpression::StaticMemberExpression(s) => (s.property.span.start, "?."),
+				MemberExpression::ComputedMemberExpression(c) => (c.expression.span().start, "?.["),
+				MemberExpression::PrivateFieldExpression(p) => (p.field.span.start, "?."),
+			};
+			self.jschanges.add(rewrite!(Span::new(object_end, end), OptionalLink { opener }));
+		}
+
 		match &it {
 			MemberExpression::StaticMemberExpression(s) => {
-				// TODO
-				// you could break this with ["postMessage"] etc
-				// however this code only exists because of recaptcha whatever
-				// and it would slow down js execution a lot
-				if s.property.name == "postMessage" && !matches!(&s.object, Expression::Super(_)) {
-					self.jschanges.add(rewrite!(s.object.span(), WrapPostMessage));
-
-					walk::walk_expression(self, &s.object);
-					return; // unwise to walk the rest of the tree
-				}
-
 				if UNSAFE_GLOBALS.contains(&s.property.name.as_str()) {
 					self.jschanges.add(rewrite!(
 						s.property.span(),
@@ -548,10 +635,20 @@ where
 		walk::walk_member_expression(self, it);
 	}
 
+	#[coverage_checked(WithStatement)]
+	fn visit_with_statement(&mut self, it: &WithStatement<'data>) {
+		self.visit_expression(&it.object);
+		self.with_depth += 1;
+		self.visit_statement(&it.body);
+		self.with_depth -= 1;
+	}
+
 	#[coverage_checked(DebuggerStatement)]
 	fn visit_debugger_statement(&mut self, it: &DebuggerStatement) {
-		// delete debugger statements entirely. some sites will spam debugger as an anti-debugging measure, and we don't want that!
-		self.jschanges.add(rewrite!(it.span, Delete));
+		// take debugger statements out entirely. some sites will spam debugger as an anti-debugging measure, and we don't want that!
+		// an empty statement is left in its place: it may be the whole body of an `if`, or all that separates the
+		// lines around it
+		self.jschanges.add(rewrite!(it.span, EmptyStatement));
 	}
 
 	// we can't overwrite window.eval in the normal way because that would make everything an
@@ -575,9 +672,115 @@ where
 				return;
 			}
 		}
-		if self.flags.scramitize {
-			self.scramitize(it.span);
+
+		let should_stamp = match &self.flags.incumbency {
+			IncumbencyMode::Stamp => true,
+			IncumbencyMode::LazyStamp => names_post_message(&it.callee),
+			_ => false,
+		};
+
+		if should_stamp {
+			let args = it.arguments_span();
+			let callee = it.callee.get_inner_expression();
+			// `(a?.b)()` is still a call of `a.b` with `a` as its receiver. It is not part of the chain, though: when
+			// the chain short circuits, the call is of `undefined`
+			let (member, throws) = match callee {
+				Expression::ComputedMemberExpression(c) => {
+					(Some((&c.object, c.expression.span(), c.optional, true)), false)
+				}
+				Expression::StaticMemberExpression(m) => {
+					(Some((&m.object, m.property.span(), m.optional, false)), false)
+				}
+				Expression::ChainExpression(chain) => match &chain.expression {
+					ChainElement::ComputedMemberExpression(c) => {
+						(Some((&c.object, c.expression.span(), c.optional, true)), !it.optional)
+					}
+					ChainElement::StaticMemberExpression(m) => {
+						(Some((&m.object, m.property.span(), m.optional, false)), !it.optional)
+					}
+					_ => (None, false),
+				},
+				_ => (None, false),
+			};
+			let private = matches!(callee, Expression::PrivateFieldExpression(_))
+				|| matches!(callee, Expression::ChainExpression(c) if matches!(c.expression, ChainElement::PrivateFieldExpression(_)));
+
+			match member {
+				// `super.m()` looks the method up on the home object but calls it with the `this` already in scope,
+				// and `super` is a keyword that cannot be parked in a temp. `super.m` does read as a value though,
+				// so hand the lookup over whole and name the receiver directly
+				Some((object, ..))
+					if matches!(object.get_inner_expression(), Expression::Super(_)) =>
+				{
+					self.jschanges.add(rewrite!(it.span, LiteralCallFn {
+						args,
+						inner: it.callee.span(),
+						receiver: CallReceiver::This,
+						optional_call: it.optional,
+					}))
+				}
+				Some((object, expression, optional, computed)) => {
+					// splitting the callee into a receiver and a lookup loses the short circuit a `?.` further up
+					// the chain would have done, so every one of them gets a nullish check of its own
+					let mut guards = 0;
+					let mut link = object.get_inner_expression();
+					loop {
+						let (inner, property, optional, computed) = match link {
+							Expression::ComputedMemberExpression(c) => {
+								(&c.object, c.expression.span(), c.optional, true)
+							}
+							Expression::StaticMemberExpression(m) => {
+								(&m.object, m.property.span(), m.optional, false)
+							}
+							_ => break,
+						};
+						self.split_members.push(link.span());
+						if optional || self.short_circuited_call(inner) {
+							let gap = Span::new(inner.span().end, property.start);
+							self.jschanges.add(rewrite!(gap, ChainGuard { computed, throws }));
+							guards += 1;
+						}
+						link = inner.get_inner_expression();
+					}
+
+					self.split_members.push(callee.span());
+					self.jschanges.add(rewrite!(it.span, MemberCallFn {
+						args,
+						object: object.span(),
+						expression,
+						optional: optional || self.short_circuited_call(object),
+						computed,
+						optional_call: it.optional,
+						guards,
+						throws,
+					}))
+				}
+				// even if you set `this.#p()` to a native method, it will always throw illegal invocation or a typeerror
+				// if you ever use this for something other than incumbency stamping this must be handled properly
+				None if private => {}
+				// `super()` runs the parent constructor rather than calling a function value, and `super` does not
+				// read as one - there is nothing here to hand to `callfn`
+				None if matches!(callee, Expression::Super(_)) => {}
+				// inside `with`, a bare `f()` is called with the `with` object as its receiver if that is where `f`
+				// was found, which only the running code knows
+				None if self.with_depth > 0 && matches!(callee, Expression::Identifier(_)) => {}
+				// anything else is called with no receiver of its own
+				None => self.jschanges.add(rewrite!(it.span, LiteralCallFn {
+					args,
+					inner: it.callee.span(),
+					receiver: CallReceiver::Undefined,
+					optional_call: it.optional || self.short_circuited_call(&it.callee),
+				})),
+			}
+		} else if !it.optional && self.short_circuited_call(&it.callee) {
+			// the call's opening paren, up to its first argument or its closing paren
+			let end = it.arguments.first().map_or(it.span.end - 1, |a| a.span().start);
+			self.jschanges.add(rewrite!(
+				Span::new(it.callee.span().end, end),
+				OptionalLink { opener: "?.(" }
+			));
 		}
+
 		walk::walk_call_expression(self, it);
 	}
 
@@ -611,7 +814,11 @@ where
 		if let Some(source) = &it.source {
 			self.rewrite_url(source, true);
 		}
-		audit_skip!(it.declaration, "export {x} is safe because you can only export locals, which the only unsafe `top/parent` obviously can't be");
+		// the declaration body is normal code and must be rewritten, we just can't touch the
+		// specifiers below since those are binding names, not references
+		if let Some(declaration) = &it.declaration {
+			self.visit_declaration(declaration);
+		}
 		audit_skip!(it.specifiers, "export {x as y} is safe because you can only export locals");
 	}
 
@@ -735,7 +942,8 @@ where
 		it: &oxc::ast::ast::ArrowFunctionExpression<'data>,
 	) {
 		if !self.flags.destructure_rewrites {
-			walk::walk_arrow_function_expression(self, it);
+			self.visit_formal_parameters(&it.params);
+			self.function_body(&it.body, it.expression);
 			return;
 		}
 
@@ -750,7 +958,7 @@ where
 			);
 		}
 
-		self.visit_function_body(&it.body);
+		self.function_body(&it.body, it.expression);
 		if let Some(stmt) = &it.body.statements.get(0) {
 			self.jschanges.add(rewrite!(
 				stmt.span(),
@@ -817,14 +1025,7 @@ where
 
 	#[coverage_checked(FunctionBody)]
 	fn visit_function_body(&mut self, it: &FunctionBody<'data>) {
-		// tag function for use in sourcemaps
-
-		if self.flags.do_sourcemaps {
-			self.jschanges
-				.add(rewrite!(Span::new(it.span.start, it.span.start), SourceTag));
-		}
-
-		walk::walk_function_body(self, it);
+		self.function_body(it, false);
 	}
 
 	#[coverage_checked(UnaryExpression)]
@@ -898,6 +1099,35 @@ where
 					declare_local_location,
 				}
 			));
+		}
+	}
+
+	/// A rewrite can make an expression statement open with a token that
+	/// continues the line before it - `($r=a,...)` for `a.b()`,
+	/// `((t)=>...)(x)` for `location = x` - so where the statement before
+	/// it relied on ASI, the two would run together into a call:
+	///
+	/// ```js
+	/// a = 1
+	/// location = 2 // -> 1((t)=>...)(2)
+	/// ```
+	///
+	/// Every statement in a list whose start got rewritten is given a `;` of its
+	/// own. Only a list needs it: a statement anywhere else - `if (x) s`,
+	/// `l: s` - follows a token nothing can continue, and an empty statement
+	/// would take its place as the body there.
+	fn visit_statements(&mut self, it: &oxc::allocator::Vec<'data, Statement<'data>>) {
+		for stmt in it {
+			let Statement::ExpressionStatement(e) = stmt else {
+				self.visit_statement(stmt);
+				continue;
+			};
+
+			let mark = self.jschanges.mark();
+			self.visit_statement(stmt);
+			if self.jschanges.rewrites_at_since(mark, e.span.start) {
+				self.jschanges.add(rewrite!(e.span, Semicolon));
+			}
 		}
 	}
 

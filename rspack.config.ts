@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,15 +18,6 @@ import {
 } from "@rspack/core";
 import { RsdoctorRspackPlugin } from "@rsdoctor/rspack-plugin";
 import { TsCheckerRspackPlugin } from "ts-checker-rspack-plugin";
-if (!process.env.CI) {
-	try {
-		writeFileSync(
-			".git/hooks/pre-commit",
-			"pnpm format\ngit update-index --again"
-		);
-		chmodSync(".git/hooks/pre-commit", 0o755);
-	} catch {}
-}
 
 function nodeExternals(
 	{ context, request }: ExternalItemFunctionData,
@@ -170,8 +161,10 @@ class TypeScriptDeclarationsPlugin {
 	}
 
 	apply(compiler: WebpackCompiler) {
-		compiler.hooks.afterEmit.tap("TypeScriptDeclarationsPlugin", () => {
-			(async () => {
+		// awaited so a build only reports done once the declarations exist
+		compiler.hooks.afterEmit.tapPromise(
+			"TypeScriptDeclarationsPlugin",
+			async () => {
 				try {
 					console.log(`Generating TypeScript declarations for ${this.dir}...`);
 					try {
@@ -213,8 +206,8 @@ class TypeScriptDeclarationsPlugin {
 						error.message
 					);
 				}
-			})();
-		});
+			}
+		);
 	}
 }
 
@@ -227,43 +220,68 @@ const createproxyappdir = join(__dirname, "packages/create-proxy-app");
 
 const wasmPath = join(scramjetdir, "dist/scramjet.wasm");
 let wasmB64: string;
-const wasmBuf = await readFile(wasmPath);
-wasmB64 = wasmBuf.toString("base64");
+try {
+	wasmB64 = (await readFile(wasmPath)).toString("base64");
+} catch {
+	throw new Error(
+		`${wasmPath} is missing: build the rewriter first with \`./cv build wasm\``
+	);
+}
+
+const swcOptions = {
+	jsc: {
+		parser: {
+			syntax: "typescript",
+			// interceptors declare their IDL with decorators (@Arguments etc.)
+			decorators: true,
+		},
+		transform: {
+			// the 2022-03 standard proposal, not the legacy TS semantics
+			decoratorVersion: "2022-03",
+		},
+		target: "es2022",
+	},
+	module: {
+		type: "es6",
+		strict: false,
+		strictMode: false,
+	},
+};
 
 export const tsloader = {
 	test: /\.ts$/,
-	loader: "builtin:swc-loader",
 	exclude: ["/node_modules/"],
-	options: {
-		jsc: {
-			parser: {
-				syntax: "typescript",
-			},
-			target: "es2022",
+	// loaders run last to first: the heritage rewrite has to see the TS source,
+	// before swc lowers the decorators
+	use: [
+		{
+			loader: "builtin:swc-loader",
+			options: swcOptions,
 		},
-		module: {
-			type: "es6",
-			strict: false,
-			strictMode: false,
+		{
+			loader: resolve(
+				__dirname,
+				"packages/core/tools/intercept-heritage-loader.mjs"
+			),
 		},
-	},
+	],
 	type: "javascript/auto",
 };
 //TODO: replace this
 function deepmerge<T extends any>(target: T, source: Partial<T>): T {
 	// this whole function is a hack, ignore all of the type errors
-	//@ts-ignore this whole function is a hack 
+	//@ts-ignore this whole function is a hack
 	const output = { ...target };
 	if (isObject(target) && isObject(source)) {
 		Object.keys(source).forEach((key) => {
-			//@ts-ignore this whole function is a hack 
+			//@ts-ignore this whole function is a hack
 			if (isObject(source[key])) {
-				//@ts-ignore this whole function is a hack 
+				//@ts-ignore this whole function is a hack
 				if (!(key in target)) Object.assign(output, { [key]: source[key] });
-				//@ts-ignore this whole function is a hack 
+				//@ts-ignore this whole function is a hack
 				else output[key] = deepmerge(target[key], source[key]);
 			} else {
-				//@ts-ignore this whole function is a hack 
+				//@ts-ignore this whole function is a hack
 				Object.assign(output, { [key]: source[key] });
 			}
 		});
@@ -274,13 +292,14 @@ function deepmerge<T extends any>(target: T, source: Partial<T>): T {
 function isObject(item: any): item is Record<string, unknown> {
 	return item && typeof item === "object" && !Array.isArray(item);
 }
-const rsDoctorPlugin = process.env.DEBUG ? new RsdoctorRspackPlugin({
-						supports: {
-							parseBundle: true,
-							banner: true,
-						},
-					})
-				: null
+const rsDoctorPlugin = process.env.DEBUG
+	? new RsdoctorRspackPlugin({
+			supports: {
+				parseBundle: true,
+				banner: true,
+			},
+		})
+	: null;
 const createGenericConfig = (options: Partial<RspackOptions>) => {
 	const def = {
 		devtool: "source-map",
@@ -297,9 +316,7 @@ const createGenericConfig = (options: Partial<RspackOptions>) => {
 				},
 			},
 		},
-		plugin: [
-			rsDoctorPlugin
-		],
+		plugins: [rsDoctorPlugin],
 		optimization: {
 			minimizer: [
 				new rspack.SwcJsMinimizerRspackPlugin({
@@ -310,16 +327,38 @@ const createGenericConfig = (options: Partial<RspackOptions>) => {
 			],
 		},
 	};
-	return defineConfig(deepmerge<RspackOptions>(def as unknown as RspackOptions, options));
+	return defineConfig(
+		deepmerge<RspackOptions>(def as unknown as RspackOptions, options)
+	);
 };
 
 type ScramjetBuildConfig = {
 	entry: RspackOptions["entry"];
-	output: RspackOptions["output"]
+	output: RspackOptions["output"];
 	rewriterWasm: string;
 	extraConfig?: Partial<RspackOptions>;
 	name: string;
+};
+const COMMITHASH = (() => {
+	try {
+		return execSync("git rev-parse --short HEAD", {
+			encoding: "utf-8",
+		}).replace(/\r?\n|\r/g, "");
+	} catch {
+		return "unknown";
+	}
+})();
+const BUILDDATE = new Date().toISOString();
+
+/** `VERSION`, `COMMITHASH` and `BUILDDATE`, for a package's own `versionInfo`. */
+function buildInfoDefines(version: string) {
+	return new rspack.DefinePlugin({
+		VERSION: JSON.stringify(version),
+		COMMITHASH: JSON.stringify(COMMITHASH),
+		BUILDDATE: JSON.stringify(BUILDDATE),
+	});
 }
+
 // Common configuration options for scramjet builds
 const createScramjetConfig = (options: ScramjetBuildConfig) => {
 	const { entry, output, rewriterWasm, extraConfig = {}, name } = options;
@@ -347,27 +386,7 @@ const createScramjetConfig = (options: ScramjetBuildConfig) => {
 			new rspack.DefinePlugin({
 				REWRITERWASM: rewriterWasm,
 			}),
-			new rspack.DefinePlugin({
-				VERSION: JSON.stringify(sjpackagemeta.version),
-			}),
-			new rspack.DefinePlugin({
-				COMMITHASH: (() => {
-					try {
-						const hash = JSON.stringify(
-							execSync("git rev-parse --short HEAD", {
-								encoding: "utf-8",
-							}).replace(/\r?\n|\r/g, "")
-						);
-
-						return hash;
-					} catch {
-						return JSON.stringify("unknown");
-					}
-				})(),
-			}),
-			new rspack.DefinePlugin({
-				BUILDDATE: JSON.stringify(new Date().toISOString()),
-			}),
+			buildInfoDefines(sjpackagemeta.version),
 		],
 		target: "webworker",
 		ignoreWarnings: [
@@ -482,11 +501,12 @@ const moduleBundledConfig = createScramjetConfig({
 		experiments: {
 			outputModule: true,
 		},
-	}
+	},
 });
 
 // Type generation configuration
 const typeGenConfig = defineConfig({
+	name: "scramjet-types",
 	context: scramjetdir,
 	entry: {
 		index: "./src/index.ts",
@@ -514,6 +534,11 @@ const typeGenConfig = defineConfig({
 	module: {
 		rules: [tsloader],
 	},
+	// this build exists only to drive declaration generation into a temp dir -
+	// nothing ships it, so its asset size is not a thing to report on
+	performance: {
+		hints: false,
+	},
 });
 
 // Load WASM for rewriter
@@ -527,7 +552,7 @@ const controllerVersionDefines = new rspack.DefinePlugin({
 
 const controllerConfig = createGenericConfig({
 	name: "scramjet-controller",
-	dependencies: ["scramjet-esmodule"],
+	dependencies: ["scramjet-iife"],
 	entry: {
 		api: join(controllerdir, "src/index.ts"),
 		inject: join(controllerdir, "src/inject.ts"),
@@ -538,13 +563,24 @@ const controllerConfig = createGenericConfig({
 		path: join(controllerdir, "dist"),
 		iife: true,
 		library: {
-			type: "var",
+			// `self`, not `var`. A top-level `var` creates a NON-CONFIGURABLE
+			// property on the global, so `$scramjetController` could never be
+			// made non-enumerable afterwards and a plain `for (const k in
+			// window)` in the guest handed it straight back -- the one name
+			// that survived every attempt to hide it.
+			//
+			// An ordinary assignment is configurable, which is what lets
+			// `wrap.ts` hide it. `self` rather than `window` because this same
+			// config builds the service worker entry, where `window` does not
+			// exist.
+			type: "self",
 			name: "$scramjetController",
 		},
 	},
 	target: "web",
 	plugins: [
 		controllerVersionDefines,
+		buildInfoDefines(controllermeta.version),
 		new ExternalStubPlugin({
 			bundleFilename: "controller.api.js",
 			stubFilename: "controller-external.mjs",
@@ -560,6 +596,9 @@ const controllerConfig = createGenericConfig({
 	],
 });
 
+const utilsmeta = JSON.parse(
+	await readFile(join(utilsdir, "package.json"), "utf-8")
+);
 const utilsVersionDefines = new rspack.DefinePlugin({
 	SCRAMJET_EXPECTED_VERSION: JSON.stringify(sjpackagemeta.version),
 	CONTROLLER_EXPECTED_VERSION: JSON.stringify(controllermeta.version),
@@ -567,7 +606,7 @@ const utilsVersionDefines = new rspack.DefinePlugin({
 
 const utilsIifeConfig = createGenericConfig({
 	name: "scramjet-utils-iife",
-	dependencies: ["scramjet-esmodule", "scramjet-controller"],
+	dependencies: ["scramjet-iife", "scramjet-controller"],
 	entry: {
 		main: join(utilsdir, "src/index.ts"),
 	},
@@ -583,6 +622,7 @@ const utilsIifeConfig = createGenericConfig({
 	target: "web",
 	plugins: [
 		utilsVersionDefines,
+		buildInfoDefines(utilsmeta.version),
 		new TypeScriptDeclarationsPlugin(
 			utilsdir,
 			"dist/temp-types-build",
@@ -594,7 +634,7 @@ const utilsIifeConfig = createGenericConfig({
 
 const utilsModuleConfig = createGenericConfig({
 	name: "scramjet-utils-esmodule",
-	dependencies: ["scramjet-esmodule", "scramjet-controller"],
+	dependencies: ["scramjet-iife", "scramjet-controller"],
 	entry: {
 		main: join(utilsdir, "src/index.ts"),
 	},
@@ -610,6 +650,7 @@ const utilsModuleConfig = createGenericConfig({
 	target: "web",
 	plugins: [
 		utilsVersionDefines,
+		buildInfoDefines(utilsmeta.version),
 		new TypeScriptDeclarationsPlugin(
 			utilsdir,
 			"dist/temp-types-build",
@@ -621,6 +662,7 @@ const utilsModuleConfig = createGenericConfig({
 
 const bootstrapConfig = createGenericConfig({
 	name: "scramjet-bootstrap",
+	dependencies: ["scramjet-controller"],
 	entry: {
 		server: join(bootstrapdir, "src/server.ts"),
 		client: join(bootstrapdir, "src/client.ts"),
@@ -655,6 +697,7 @@ const bootstrapConfig = createGenericConfig({
 
 const bootstrapStaticConfig = createGenericConfig({
 	name: "scramjet-bootstrap-static",
+	dependencies: ["scramjet-controller"],
 	entry: {
 		static: join(bootstrapdir, "src/static.ts"),
 	},

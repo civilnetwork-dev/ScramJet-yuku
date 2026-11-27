@@ -11,14 +11,16 @@ import {
 	ScramjetFetchHandler,
 	ScramjetHeaders,
 	setWasm,
+	splitFragment,
 	Tap,
 	type CookieSyncOptions,
 	type FetchHooks,
 	type ScramjetConfig,
 	type ScramjetContext,
+	type ScramjetFlags,
 	type ScramjetInterface,
-	type TrackedHistoryState,
 	Plugin,
+	unrewriteUrl,
 } from "@mercuryworkshop/scramjet";
 import { CONTROLLERFRAME } from "./symbols";
 import type {
@@ -33,9 +35,7 @@ import type {
 } from "./types";
 import { assertRuntimeScramjetVersion } from "./version";
 
-export { VERSION } from "./version";
-export { assertRuntimeScramjetVersion } from "./version";
-
+export { versionInfo } from "./version";
 export type Config = {
 	prefix: string;
 	scramjetPath: string;
@@ -68,7 +68,6 @@ export const config: Config = {
 const scramjetConfig: Partial<ScramjetConfig> = {
 	flags: {
 		...scramjetDefaultConfig.flags,
-		allowFailedIntercepts: true,
 	},
 	maskedfiles: ["inject.js", "scramjet.wasm.js"],
 };
@@ -210,7 +209,12 @@ type ControllerInit = {
 };
 
 type FrameOptions = {
-	plugins: ManagedPlugin[];
+	plugins?: ManagedPlugin[];
+	/**
+	 * Overrides of the controller's flags for this frame, and for everything
+	 * loaded in it: its subframes and workers run with the same flags.
+	 */
+	flags?: Partial<ScramjetFlags>;
 };
 
 export class Controller {
@@ -221,7 +225,6 @@ export class Controller {
 	cookieJar = new CookieJar();
 	frames: Frame[] = [];
 	serviceWorkerController: ServiceWorker;
-	guardServiceWorkerRevive = true;
 
 	private ready: Promise<void>;
 	private readyResolve!: () => void;
@@ -266,16 +269,13 @@ export class Controller {
 	private methods: MethodsDefinition<Controllerbound> = {
 		ready: async () => {
 			this.readyResolve();
-			setTimeout(() => {
-				this.guardServiceWorkerRevive = false;
-			}, 5000);
 		},
 		request: async (data) => {
 			const path = new URL(data.rawUrl).pathname;
 			const frame = this.frames.find((f) => path.startsWith(f.prefix));
 			if (!frame) throw new Error("No frame found for request");
 			try {
-				// doesn't actually *load* every request, but hold up requests until the promise finishes
+				// doesn't actually *load* every request, but hold u requests until the promise finishes
 				await this.loadSavedCookies();
 
 				if (path === frame.prefix + this.config.virtualWasmPath) {
@@ -314,6 +314,7 @@ export class Controller {
 						: undefined,
 					rawUrl: new URL(data.rawUrl),
 					rawReferrer: data.rawReferrer,
+					rawReferrerPolicy: data.rawReferrerPolicy,
 					rawDestination: data.destination,
 					method: data.method,
 					mode: data.mode,
@@ -513,11 +514,11 @@ export class Controller {
 				return;
 			}
 
-			if (e.data.$controller$swrevive) {
-				// if we just spawned the service worker, it will send this even though it's not actually dead
-				// TODO: pretty jank, fix at some point
-				if (this.guardServiceWorkerRevive) {
-					return;
+			const revive = e.data?.$controller$swrevive;
+			if (revive && typeof revive === "object") {
+				if (revive.id !== undefined && revive.id !== this.id) return;
+				if (e.source instanceof ServiceWorker) {
+					this.serviceWorkerController = e.source;
 				}
 				this.setupMessagePort();
 			}
@@ -544,6 +545,7 @@ export class Controller {
 			{
 				$controller$init: {
 					prefix: this.prefix,
+					basePrefix: this.config.prefix,
 					id: this.id,
 				},
 			},
@@ -668,7 +670,7 @@ function yieldGetInjectScripts(
 ) {
 	const getInjectScripts: ScramjetInterface["getInjectScripts"] = (
 		meta,
-		handler,
+		_root,
 		htmlcontext,
 		script
 	) => {
@@ -700,7 +702,7 @@ function yieldGetInjectScripts(
 						codecEncode: ${codecEncode.toString()},
 						codecDecode: ${codecDecode.toString()},
 						initHeaders: ${JSON.stringify(htmlcontext.headers ?? [])},
-						history: ${JSON.stringify(htmlcontext.history ?? [])},
+						referrer: ${JSON.stringify(htmlcontext.referrer)},
 					})
 				`)
 			),
@@ -712,6 +714,11 @@ function yieldGetInjectScripts(
 export class Frame {
 	id: string;
 	prefix: string;
+	/**
+	 * The controller's config with this frame's flags applied. A frame with its
+	 * own flags takes a copy when it is created.
+	 */
+	scramjetConfig: ScramjetConfig;
 	fetchHandler: ScramjetFetchHandler;
 	hooks: {
 		fetch: FetchHooks;
@@ -721,13 +728,13 @@ export class Frame {
 
 	get context(): ScramjetContext {
 		return {
-			config: this.controller.scramjetConfig,
+			config: this.scramjetConfig,
 			prefix: new URL(this.prefix, location.href),
 			cookieJar: this.controller.cookieJar,
 			interface: {
 				getInjectScripts: yieldGetInjectScripts(
 					this.controller.config,
-					this.controller.scramjetConfig,
+					this.scramjetConfig,
 					new URL(this.prefix, location.href),
 					this.controller.cookieJar,
 					this.controller.config.codec.encode,
@@ -747,7 +754,7 @@ export class Frame {
 						setWasm(Uint8Array.from(atob(self.WASM), (c) => c.charCodeAt(0)));
 						delete self.WASM;
 
-						const sjconfig = ${JSON.stringify(this.controller.scramjetConfig)};
+						const sjconfig = ${JSON.stringify(this.scramjetConfig)};
 						const prefix = new URL("${this.prefix}", location.href);
 
 						const context = {
@@ -785,6 +792,14 @@ export class Frame {
 	) {
 		this.id = makeId();
 		this.prefix = this.controller.prefix + this.id + "/";
+		// without overrides the frame shares the controller's config, so changes
+		// to it still reach the frame
+		this.scramjetConfig = options.flags
+			? {
+					...controller.scramjetConfig,
+					flags: { ...controller.scramjetConfig.flags, ...options.flags },
+				}
+			: controller.scramjetConfig;
 
 		this.fetchHandler = new ScramjetFetchHandler({
 			crossOriginIsolated: self.crossOriginIsolated,
@@ -854,11 +869,48 @@ export class Frame {
 
 	go(url: string) {
 		const encoded = rewriteUrl(url, this.context, {
-			//@ts-expect-error
+			//@ts-expect-error TODO: fix branded types leaking into core api
 			origin: new URL(location.href),
-			//@ts-expect-error
+			//@ts-expect-error TODO: fix branded types leaking into core api
 			base: new URL(location.href),
 		});
-		this.element.src = encoded;
+		this.element.src = this.sameDocument(url) ?? encoded;
+	}
+
+	/**
+	 * The real URL of the frame's document with `url`'s fragment, when `url`
+	 * is a fragment of that same document - or null.
+	 *
+	 * Going to `page#b` from `page#a` is a fragment navigation: it scrolls,
+	 * and fires `hashchange`, without reloading anything. The browser only
+	 * sees one when the frame's new URL equals its document's real URL but for
+	 * the fragment, and a rewritten URL does not - it lacks the query the
+	 * document was loaded with.
+	 */
+	private sameDocument(url: string): string | null {
+		let raw: string | undefined;
+		try {
+			raw = this.element.contentWindow?.location.href;
+		} catch {
+			return null;
+		}
+		if (!raw) return null;
+
+		let target: URL;
+		let current: URL;
+		try {
+			target = new URL(url);
+			current = new URL(unrewriteUrl(raw, this.context));
+		} catch {
+			return null;
+		}
+
+		const [withoutFragment, fragment] = splitFragment(target.href);
+		// without a fragment it loads a new document, which it has to request
+		// afresh
+		if (fragment === null) return null;
+		if (splitFragment(current.href)[0] !== withoutFragment) return null;
+
+		return splitFragment(raw)[0] + (fragment ?? "");
 	}
 }
