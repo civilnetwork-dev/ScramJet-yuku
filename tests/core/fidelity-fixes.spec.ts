@@ -5,6 +5,8 @@ import { setWasmBytes } from "../../src/zig/wasm";
 import { CookieJar } from "@/shared/cookie";
 import { rewriteHtml } from "@rewriters/html";
 import { rewriteResponseHeaders } from "@/fetch/headers";
+import { parseRequest } from "@/fetch/parse";
+import { rewriteUrl, type RewriteUrlOptions } from "@rewriters/url";
 import { Tap } from "@/Tap";
 import type { ScramjetContext } from "@/shared";
 import type { ScramjetConfig } from "@/types";
@@ -99,6 +101,37 @@ describe("Fidelity and leak-prevention fixes", () => {
 		expect(refresh).toContain(
 			"/~/sj/t/f/https%3A%2F%2Fleak.example%2Fredirected%3Fa%3D1"
 		);
+	});
+
+	it.each<RewriteUrlOptions>([
+		{
+			topFrame: "top-name",
+			parentFrame: "parent-name",
+			isIframe: "1",
+			mode: "cors",
+			credentials: "include",
+			destination: "iframe",
+		},
+		{ isModule: true },
+	])("reads back every query parameter it writes (%o)", (options) => {
+		// an unknown name is taken for a GET form's field and replaces the
+		// site's query: Google's apps menu iframe lost `origin`
+		const site =
+			"https://ogs.google.com/widget/app/so?eom=1&origin=https%3A%2F%2Fwww.google.com";
+		const meta = {
+			origin: new URL("https://www.google.com/"),
+			base: new URL("https://www.google.com/"),
+			initiatorOrigin: "https://elsewhere.example",
+		} as any;
+		const rawUrl = new URL(rewriteUrl(site, ctx, meta, options));
+		const parsed = parseRequest(
+			{ rawUrl, rawDestination: "iframe", mode: "navigate" } as any,
+			{ context: ctx } as any
+		);
+		expect(parsed.hadExtraParams).toBe(false);
+		expect(parsed.url.href).toBe(site);
+		expect(parsed.meta.topFrameName).toBe(options.topFrame);
+		expect(parsed.meta.parentFrameName).toBe(options.parentFrame);
 	});
 
 	it("enforces CookieJar SameSite=None+Secure and PSL Domain validation", () => {

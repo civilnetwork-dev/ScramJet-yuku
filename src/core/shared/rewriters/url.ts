@@ -154,9 +154,11 @@ function encodeOriginCached(origin: string): string {
 	return lastEncodedOriginVal;
 }
 
+// `QP`'s names (fetch/parse.ts), encoded. A name it does not know is read as a
+// GET form's field and replaces the site's own query: every iframe src lost it
 const QP_MODULE = "%24module=module";
-const QP_TOPFRAME = "%24topframe=";
-const QP_PARENTFRAME = "%24parentframe=";
+const QP_TOPFRAME = "%24tf=";
+const QP_PARENTFRAME = "%24pf=";
 const QP_IFRAME = "%24iframe=";
 const QP_MODE = "%24mode=";
 const QP_CRED = "%24cred=";

@@ -1,6 +1,6 @@
 {
 	"name": "@mercuryworkshop/scramjet",
-	"version": "3.0.0-yuku.1",
+	"version": "3.0.0-yuku.2",
 	"description": "An interception-based web proxy: the core, controller, utils and RPC in one package, with its rewriters and client packages in Zig/WebAssembly",
 	"license": "AGPL-3.0-only",
 	"author": "Mercury Workshop",
