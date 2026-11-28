@@ -1,0 +1,83 @@
+{
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"plugins": ["typescript", "unicorn", "oxc"],
+	"jsPlugins": [
+		{
+			"name": "scramjet-core",
+			"specifier": "./tools/oxlint/scramjet-core-plugin.mjs"
+		}
+	],
+	"ignorePatterns": [
+		"dist/**",
+		"zig/**",
+		"zig-out/**",
+		".zig-cache/**",
+		"node_modules/**",
+		"tests/runway/**",
+		"tests/core/htmlparser/__snapshots__/**"
+	],
+	"rules": {
+		"no-await-in-loop": "warn",
+		"no-unused-labels": "warn",
+		"getter-return": "error",
+		"no-var": "error",
+		"no-this-before-super": "warn",
+		"no-useless-return": "error",
+		"prefer-const": "warn",
+		"no-unreachable": "warn",
+		"no-empty": "off",
+		"no-debugger": "off",
+		"typescript/no-explicit-any": "off",
+		"typescript/ban-ts-comment": "off",
+		"typescript/no-require-imports": "off",
+		"no-unused-vars": [
+			"warn",
+			{
+				"argsIgnorePattern": "^_",
+				"varsIgnorePattern": "^_",
+				"caughtErrorsIgnorePattern": "^_"
+			}
+		]
+	},
+	"overrides": [
+		{
+			"files": ["src/core/**/*.ts"],
+			"rules": {
+				"scramjet-core/intercept-brand-check": "error",
+				"scramjet-core/no-globals": [
+					"error",
+					{
+						"allow": [
+							"BUILDDATE",
+							"COMMITHASH",
+							"dbg",
+							"setTimeout",
+							"VERSION",
+							"REWRITERWASM"
+						]
+					}
+				],
+				"scramjet-core/no-instanceof": "error"
+			}
+		},
+		{
+			"files": ["src/core/shared/snapshot.ts", "src/zig/**/*.ts"],
+			"rules": {
+				"scramjet-core/no-globals": "off"
+			}
+		},
+		{
+			"files": ["src/core/client/**/*.ts"],
+			"rules": {
+				"scramjet-core/no-poisoned-ctx-value": "warn",
+				"scramjet-core/no-unsafe-iteration": "error"
+			}
+		},
+		{
+			"files": ["src/core/Tap.ts"],
+			"rules": {
+				"scramjet-core/no-unsafe-iteration": "error"
+			}
+		}
+	]
+}

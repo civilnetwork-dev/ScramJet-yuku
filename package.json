@@ -1,39 +1,97 @@
 {
-	"name": "scramjet-root",
-	"version": "1.0.0",
-	"description": "",
-	"type": "module",
-	"keywords": [],
-	"author": "Mercury Workshop",
+	"name": "@mercuryworkshop/scramjet",
+	"version": "3.0.0-yuku.1",
+	"description": "An interception-based web proxy: the core, controller, utils and RPC in one package, with its rewriters and client packages in Zig/WebAssembly",
 	"license": "AGPL-3.0-only",
-	"packageManager": "pnpm@12.17.0",
+	"author": "Mercury Workshop",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/civilnetwork-dev/ScramJet-yuku"
+	},
+	"files": [
+		"dist",
+		"lib"
+	],
+	"type": "module",
+	"main": "./dist/scramjet-external.mjs",
+	"module": "./dist/scramjet-external.mjs",
+	"types": "./dist/types/core/typesEntry.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/types/core/typesEntry.d.ts",
+			"default": "./dist/scramjet-external.mjs"
+		},
+		"./bundled": {
+			"types": "./dist/types/core/index.d.ts",
+			"default": "./dist/scramjet.mjs"
+		},
+		"./bundled-wasm": {
+			"types": "./dist/types/core/index.d.ts",
+			"default": "./dist/scramjet_bundled.mjs"
+		},
+		"./controller": {
+			"types": "./dist/types/controller/typesEntry.d.ts",
+			"default": "./dist/controller-external.mjs"
+		},
+		"./utils": {
+			"types": "./dist/types/utils/typesEntry.d.ts",
+			"import": "./dist/scramjet-utils.mjs",
+			"default": "./dist/scramjet-utils.js"
+		},
+		"./rpc": {
+			"types": "./dist/types/rpc/index.d.ts",
+			"default": "./dist/rpc.mjs"
+		},
+		"./path": {
+			"types": "./lib/index.d.ts",
+			"default": "./lib/index.cjs"
+		},
+		"./package.json": "./package.json"
+	},
 	"scripts": {
-		"cv": "node --no-warnings=ExperimentalWarning packages/cv/main.ts",
-		"preinstall": "npx only-allow pnpm"
-	},
-	"ava": {
-		"files": [
-			"tests/ci/**/*.js"
-		],
-		"verbose": true
-	},
-	"devDependencies": {
-		"@fastify/deepmerge": "^3.2.1",
-		"@mercuryworkshop/wisp-js": "catalog:",
-		"@rsdoctor/rspack-plugin": "^1.4.0",
-		"@rspack/cli": "^1.5.8",
-		"@rspack/core": "^1.5.8",
-		"ava": "^6.4.1",
-		"chafa-wasm": "^0.3.1",
-		"chalk": "^5.6.2",
-		"eslint": "^10.2.0",
-		"glob": "^13.0.6",
-		"rspack-merge": "^1.0.1",
-		"ts-checker-rspack-plugin": "^1.1.6",
-		"tsc-alias": "^1.8.16",
-		"vite": "^7.3.0"
+		"zig:build": "zig build wasm --build-file zig/build.zig --prefix .",
+		"zig:test": "zig build test --build-file zig/build.zig",
+		"zig:bench": "zig build bench --build-file zig/build.zig",
+		"zig:wpt": "zig build wpt --build-file zig/build.zig",
+		"build:js": "rolldown -c rolldown.config.ts",
+		"build:types": "tsc -p tsconfig.types.json && bun tools/fix-declarations.ts",
+		"build": "bun run zig:build && bun run build:js && bun run build:types",
+		"dev": "DEV=1 rolldown -c rolldown.config.ts --watch",
+		"typecheck": "tsc --noEmit -p tsconfig.json",
+		"lint": "oxlint",
+		"lint:fix": "oxlint --fix",
+		"format": "oxfmt --write .",
+		"format:check": "oxfmt --check .",
+		"analyze": "fallow",
+		"test": "vitest run",
+		"test:ci": "vitest run tests/ci",
+		"test:unit": "vitest run tests/core tests/unit tests/tools",
+		"test:runway": "node --no-warnings tests/runway/src/index.ts",
+		"prepack": "bun run build"
 	},
 	"dependencies": {
-		"prettier": "^3.6.2"
-	}
+		"@mercuryworkshop/proxy-transports": "^1.0.2"
+	},
+	"devDependencies": {
+		"@mercuryworkshop/epoxy-transport": "^3.0.2",
+		"@mercuryworkshop/libcurl-transport": "2.0.6",
+		"@mercuryworkshop/wisp-js": "^0.4.1",
+		"@types/istanbul-lib-coverage": "^2.0.6",
+		"@types/node": "^24.3.1",
+		"@types/serviceworker": "^0.0.197",
+		"@types/trusted-types": "^2.0.7",
+		"@types/ws": "^8.18.1",
+		"fallow": "latest",
+		"glob": "^13.0.6",
+		"istanbul-lib-coverage": "^3.2.2",
+		"oxfmt": "latest",
+		"oxlint": "latest",
+		"playwright": "^1.61.0",
+		"rolldown": "latest",
+		"typescript": "^5.9.3",
+		"v8-to-istanbul": "^9.3.0",
+		"vitest": "^4.1.11",
+		"ws": "^8.18.3"
+	},
+	"packageManager": "bun@1.4.5"
 }

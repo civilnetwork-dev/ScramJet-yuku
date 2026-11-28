@@ -1,0 +1,282 @@
+const std = @import("std");
+const Module = std.Build.Module;
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const host = b.graph.host;
+
+    const options = b.addOptions();
+    options.addOption(bool, "source_maps", b.option(
+        bool,
+        "codegen-source-maps",
+        "Compile source-map support into the code generator (default true)",
+    ) orelse true);
+    const codegen_options = options.createModule();
+
+    const parser = addParser(b, codegen_options, "parser", target, optimize);
+    const spec = parser.import_table.get("spec").?;
+    const transfer = createTransfer(b, parser);
+
+    const gen_unicode_id = b.addExecutable(.{
+        .name = "gen-unicode-id",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gen_unicode_id.zig"),
+            .target = host,
+            .optimize = optimize,
+        }),
+    });
+    b.step("generate-unicode-id", "Generate unicode identifier tables")
+        .dependOn(&b.addRunArtifact(gen_unicode_id).step);
+
+    const tools_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "spec", .module = spec }},
+        }),
+    });
+    b.step("test-tools", "Run the tools tests").dependOn(&b.addRunArtifact(tools_tests).step);
+
+    const test_step = b.step("test", "Run all tests");
+    for ([_]*Module{ parser.import_table.get("util").?, spec, parser, transfer }) |tested| {
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tested })).step);
+    }
+    const zig_tests = b.addRunArtifact(b.addTest(.{
+        .root_module = withParser(b, "src/parser/testing/root.zig", parser),
+    }));
+    // corpus tests read fixtures relative to the repo root
+    zig_tests.setCwd(b.path("."));
+    test_step.dependOn(&zig_tests.step);
+
+    const safe_parser = addParser(b, codegen_options, null, host, .safe);
+    const fuzz = b.addRunArtifact(b.addExecutable(.{
+        .name = "fuzz",
+        .root_module = withParser(b, "src/parser/testing/fuzz/main.zig", safe_parser),
+    }));
+    fuzz.has_side_effects = true;
+    b.step("fuzz", "Fuzz the JS/TS parser for crashes and memory bugs").dependOn(&fuzz.step);
+
+    const codegen_reference = b.addExecutable(.{
+        .name = "codegen-reference",
+        .root_module = withParser(b, "src/parser/testing/codegen/reference.zig", safe_parser),
+    });
+    b.step("codegen-reference", "Build the Zig printer reference the JS printer is checked against")
+        .dependOn(&b.addInstallArtifact(codegen_reference, .{}).step);
+
+    const profile_target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
+    const profile_parser = addParser(b, codegen_options, null, profile_target, .fast);
+    const profile = b.addExecutable(.{
+        .name = "profile",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("profile/native.zig"),
+            .target = profile_target,
+            .optimize = .fast,
+            // flamegraphs name functions from the debug info
+            .strip = false,
+            // CodSpeed simulation cannot measure a statically linked executable
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "parser", .module = profile_parser },
+                .{ .name = "transfer", .module = createTransfer(b, profile_parser) },
+            },
+        }),
+    });
+    b.step("profile", "Build the native profile of the Zig core")
+        .dependOn(&b.addInstallArtifact(profile, .{}).step);
+
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+        .cpu_model = .{ .explicit = &std.Target.wasm.cpu.mvp },
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
+    });
+    _ = addParser(b, codegen_options, "parser-wasm", wasm_target, .fast);
+    const yuku_wasm = addWasmFrom(b, b, "yuku");
+    b.step("wasm", "Build the WebAssembly module")
+        .dependOn(&b.addInstallArtifact(yuku_wasm, .{}).step);
+
+    const addons = b.step("native", "Build the Node-API addon for each platform the package ships");
+    const addon_step = b.step("addon", "Install the Node-API addon for this platform in native/");
+    var host_addon: ?*std.Build.Step = null;
+    for (native_platforms) |platform| {
+        var query = platform.query;
+        query.cpu_model = .baseline;
+        const module_name = b.fmt("parser-{s}", .{platform.name});
+        _ = addParser(b, codegen_options, module_name, b.resolveTargetQuery(query), .fast);
+        const addon = addAddonFrom(b, b, platform.name);
+        const addon_files = b.addUpdateSourceFiles();
+        addon_files.addCopyFileToSource(
+            addon.getEmittedBin(),
+            b.fmt("npm/{s}/yuku.node", .{platform.name}),
+        );
+        addons.dependOn(&addon_files.step);
+        if (query.os_tag == host.result.os.tag and query.cpu_arch == host.result.cpu.arch) {
+            std.debug.assert(host_addon == null);
+            host_addon = &addon_files.step;
+            addon_step.dependOn(&installAddon(b, addon, platform.name).step);
+        }
+    }
+
+    const main = b.addExecutable(.{
+        .name = "yuku",
+        .root_module = withParser(b, "src/main.zig", parser),
+    });
+    b.installArtifact(main);
+    b.step("run", "Run the src/main.zig toolchain playground")
+        .dependOn(&b.addRunArtifact(main).step);
+
+    const generator = b.addExecutable(.{
+        .name = "generate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/generate.zig"),
+            .target = host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "parser", .module = parser },
+                .{ .name = "transfer", .module = transfer },
+                .{ .name = "spec", .module = spec },
+            },
+        }),
+    });
+    const package_files = b.addUpdateSourceFiles();
+    package_files.addCopyFileToSource(yuku_wasm.getEmittedBin(), "npm/wasm/yuku.wasm");
+    for ([_][2][]const u8{
+        .{ "decoder", "npm/yuku/core/decode.js" },
+        .{ "encoder", "npm/yuku/core/encode.js" },
+        .{ "walk_tables", "npm/yuku/ast/generated.ts" },
+        .{ "token_types", "npm/yuku/types/tokens.ts" },
+        .{ "identifier_tables", "npm/yuku/ast/identifier-tables.ts" },
+        .{ "jsx_entities", "npm/yuku/ast/jsx-entities.ts" },
+    }) |output| {
+        const run = b.addRunArtifact(generator);
+        run.addArg(output[0]);
+        package_files.addCopyFileToSource(run.captureStdOut(.{}), output[1]);
+    }
+    const package_step = b.step(
+        "package",
+        "Write the WebAssembly, this platform's addon, and the generated sources of npm/",
+    );
+    package_step.dependOn(&package_files.step);
+    if (host_addon) |addon| package_step.dependOn(addon);
+}
+
+const native_platforms = [_]struct { name: []const u8, query: std.Target.Query }{
+    .{ .name = "darwin-arm64", .query = .{
+        .cpu_arch = .aarch64,
+        .os_tag = .macos,
+        .os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } },
+    } },
+    .{ .name = "darwin-x64", .query = .{
+        .cpu_arch = .x86_64,
+        .os_tag = .macos,
+        .os_version_min = .{ .semver = .{ .major = 10, .minor = 15, .patch = 0 } },
+    } },
+    .{ .name = "linux-arm64", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .none } },
+    .{ .name = "linux-x64", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .none } },
+    .{ .name = "win32-arm64", .query = .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu } },
+    .{ .name = "win32-x64", .query = .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu } },
+};
+
+pub fn addAddons(b: *std.Build, yuku: *std.Build.Dependency) void {
+    for (native_platforms) |platform| {
+        const addon = addAddonFrom(b, yuku.builder, platform.name);
+        b.getInstallStep().dependOn(&installAddon(b, addon, platform.name).step);
+    }
+}
+
+fn addAddonFrom(b: *std.Build, yuku: *std.Build, platform: []const u8) *std.Build.Step.Compile {
+    const parser = yuku.modules.get(b.fmt("parser-{s}", .{platform})).?;
+    const addon = b.addLibrary(.{
+        .name = "yuku",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = yuku.path("src/parser/ffi/napi.zig"),
+            .target = parser.resolved_target.?,
+            .optimize = .fast,
+            .strip = true,
+            .imports = &.{.{ .name = "parser", .module = parser }},
+        }),
+    });
+    addon.linker_allow_shlib_undefined = true;
+    return addon;
+}
+
+fn installAddon(
+    b: *std.Build,
+    addon: *std.Build.Step.Compile,
+    platform: []const u8,
+) *std.Build.Step.InstallFile {
+    const path = b.fmt("native/{s}.node", .{platform});
+    return b.addInstallFileWithDir(addon.getEmittedBin(), .prefix, path);
+}
+
+pub fn addWasm(
+    b: *std.Build,
+    yuku: *std.Build.Dependency,
+    name: []const u8,
+) *std.Build.Step.Compile {
+    return addWasmFrom(b, yuku.builder, name);
+}
+
+fn addWasmFrom(b: *std.Build, yuku: *std.Build, name: []const u8) *std.Build.Step.Compile {
+    const parser = yuku.modules.get("parser-wasm").?;
+    const wasm = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
+        .root_source_file = yuku.path("src/parser/ffi/wasm.zig"),
+        .target = parser.resolved_target.?,
+        .optimize = parser.optimize.?,
+        .strip = true,
+        .imports = &.{.{ .name = "parser", .module = parser }},
+    }) });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    wasm.stack_size = 4 * 1024 * 1024;
+    return wasm;
+}
+
+fn addParser(
+    b: *std.Build,
+    codegen_options: *Module,
+    name: ?[]const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) *Module {
+    const util = b.createModule(.{
+        .root_source_file = b.path("src/util/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const spec = b.createModule(.{
+        .root_source_file = b.path("src/spec/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "util", .module = util }},
+    });
+    const options: Module.CreateOptions = .{
+        .root_source_file = b.path("src/parser/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "util", .module = util },
+            .{ .name = "spec", .module = spec },
+            .{ .name = "codegen_options", .module = codegen_options },
+        },
+    };
+    const parser = if (name) |n| b.addModule(n, options) else b.createModule(options);
+    spec.addImport("parser", parser);
+    return parser;
+}
+
+fn createTransfer(b: *std.Build, parser: *Module) *Module {
+    return withParser(b, "src/parser/ffi/transfer/root.zig", parser);
+}
+
+fn withParser(b: *std.Build, path: []const u8, parser: *Module) *Module {
+    return b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = parser.resolved_target,
+        .optimize = parser.optimize,
+        .imports = &.{.{ .name = "parser", .module = parser }},
+    });
+}

@@ -1,0 +1,12 @@
+.{
+    .name = .scramjet_zig,
+    .version = "3.0.0",
+    .fingerprint = 0xc5310d50ff222a59,
+    .minimum_zig_version = "0.17.0-dev.1756",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "packages",
+    },
+}

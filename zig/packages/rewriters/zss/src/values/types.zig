@@ -1,0 +1,899 @@
+const std = @import("std");
+const zss = @import("../zss.zig");
+
+/// A <percentage> of a length, as written: 6 for `6%` (Blink's `Length::Percent`).
+/// Its length of a base is `Layout/solve.zig percentage` (Blink: `LayoutUnit(float(
+/// base * percent / 100))`); keeping the number keeps that exact — a fraction cannot
+/// (0.29 is not a float: 29% of 100px would come out 1/64 px short).
+pub const Percentage = struct {
+    number: f32,
+
+    /// The fraction (`number / 100`), for uses that are not a LayoutUnit.
+    pub fn fraction(p: Percentage) f32 {
+        return p.number / 100.0;
+    }
+};
+
+pub const CssWideKeyword = enum(u2) {
+    initial = 1,
+    inherit = 2,
+    unset = 3,
+};
+
+pub const Display = enum {
+    block,
+    @"inline",
+    inline_block,
+    table,
+    table_row,
+    table_cell,
+    table_row_group,
+    table_header_group,
+    table_footer_group,
+    table_column_group,
+    table_column,
+    table_caption,
+    flex,
+    inline_flex,
+    inline_grid,
+    grid,
+    list_item,
+    /// CSS Display 3 §2.5: the element generates no box; its children
+    /// take its place (`Layout.skipContents`).
+    contents,
+    none,
+};
+
+//pub const Display = enum {
+//    // display-outside, display-inside
+//    block,
+//    inline_,
+//    run_in,
+//    flow,
+//    flow_root,
+//    table,
+//    flex,
+//    grid,
+//    ruby,
+//    block_flow,
+//    block_flow_root,
+//    block_table,
+//    block_flex,
+//    block_grid,
+//    block_ruby,
+//    inline_flow,
+//    inline_flow_root,
+//    inline_table,
+//    inline_flex,
+//    inline_grid,
+//    inline_ruby,
+//    run_in_flow,
+//    run_in_flow_root,
+//    run_in_table,
+//    run_in_flex,
+//    run_in_grid,
+//    run_in_ruby,
+//    // display-listitem
+//    list_item,
+//    block_list_item,
+//    inline_list_item,
+//    run_in_list_item,
+//    flow_list_item,
+//    flow_root_list_item,
+//    block_flow_list_item,
+//    block_flow_root_list_item,
+//    inline_flow_list_item,
+//    inline_flow_root_list_item,
+//    run_in_flow_list_item,
+//    run_in_flow_root_list_item,
+//    // display-internal
+//    table_row_group,
+//    table_header_group,
+//    table_footer_group,
+//    table_row,
+//    table_cell,
+//    table_column_group,
+//    table_column,
+//    table_caption,
+//    ruby_base,
+//    ruby_text,
+//    ruby_base_container,
+//    ruby_text_container,
+//    // display-box
+//    contents,
+//    none,
+//    // display-legacy
+//    legacy_inline_block,
+//    legacy_inline_table,
+//    legacy_inline_flex,
+//    legacy_inline_grid,
+//    // css-wide
+//};
+
+pub const Position = enum {
+    static,
+    relative,
+    absolute,
+    sticky,
+    fixed,
+};
+
+pub const ZIndex = union(enum) {
+    integer: i32,
+    auto,
+};
+
+pub const BoxSizing = enum {
+    content_box,
+    border_box,
+};
+
+pub const Float = enum {
+    left,
+    right,
+    none,
+};
+
+pub const Overflow = enum {
+    visible,
+    hidden,
+    scroll,
+    auto,
+    /// CSS Overflow 3 §3.1: clipped like `hidden`, but the box is not a
+    /// scroll container and does not establish a formatting context.
+    clip,
+
+    /// hidden, scroll and auto make the box a scroll container.
+    pub fn scrollContainer(o: Overflow) bool {
+        return switch (o) {
+            .hidden, .scroll, .auto => true,
+            .visible, .clip => false,
+        };
+    }
+};
+
+pub const FlexDirection = enum {
+    row,
+    row_reverse,
+    column,
+    column_reverse,
+};
+
+pub const JustifyContent = enum {
+    /// The initial value (CSS-ALIGN-3 §5.1); behaves as `flex-start` in a
+    /// flex container (`stretch` → `flex-start` fallback, Flexbox §8).
+    normal,
+    flex_start,
+    flex_end,
+    center,
+    space_between,
+    space_around,
+};
+
+pub const AlignItems = enum {
+    /// The initial value (CSS-ALIGN-3 §6.1); behaves as `stretch` in a flex
+    /// container.
+    normal,
+    stretch,
+    flex_start,
+    flex_end,
+    center,
+    baseline,
+};
+
+/// align-self: per-item override of the container's align-items.
+/// `auto` (the initial value) defers to the container's align-items.
+/// Any other value acts the same as the align-items value of the same name.
+pub const AlignSelf = enum {
+    auto,
+    stretch,
+    flex_start,
+    flex_end,
+    center,
+    baseline,
+};
+
+/// flex-grow / flex-shrink: non-negative number (default grow=0, shrink=1)
+pub const FlexFactor = f32;
+
+/// flex-basis: auto | <length> | <percentage>
+pub const FlexBasis = union(enum) {
+    auto,
+    px: f32,
+    /// Font-relative lengths (CSS Values 4 §6.1): resolved against the element's font
+    /// sizes where layout reads them.
+    em: f32,
+    rem: f32,
+    percentage: Percentage,
+};
+
+/// A <length> as specified: absolute units folded to px, font-relative ones kept until
+/// the element's font sizes are known (CSS Values 4 §6.1).
+pub const Length = union(enum) {
+    px: f32,
+    em: f32,
+    rem: f32,
+
+    pub fn resolvePx(self: Length, font_size_px: f32, root_font_size_px: f32) f32 {
+        return switch (self) {
+            .px => |v| v,
+            .em => |v| v * font_size_px,
+            .rem => |v| v * root_font_size_px,
+        };
+    }
+
+    /// The length as written, for sign checks.
+    pub fn number(self: Length) f32 {
+        return switch (self) {
+            inline else => |v| v,
+        };
+    }
+};
+
+pub const FlexWrap = enum {
+    nowrap,
+    wrap,
+    wrap_reverse,
+};
+
+pub const WhiteSpace = enum {
+    normal,
+    nowrap,
+    pre,
+    pre_wrap,
+    pre_line,
+};
+
+pub const OverflowWrap = enum {
+    normal,
+    break_word,
+};
+
+pub const ListStyleType = enum {
+    disc,
+    circle,
+    square,
+    decimal,
+    none,
+};
+
+// --- CSS Grid types ---
+
+/// Maximum number of explicit grid tracks per dimension.
+pub const MAX_GRID_TRACKS = 8;
+/// Maximum number of named grid areas per container.
+pub const MAX_GRID_AREAS = 16;
+
+/// A single grid track size definition.
+/// Covers the subset needed for Wikipedia: fixed, fr, min-content, max-content, auto, minmax().
+pub const GridTrackSize = struct {
+    kind: Kind = .auto,
+    /// For .fixed: the resolved length in layout units.
+    /// For .fr: the fraction value encoded via @bitCast from f32.
+    /// For .minmax: the min value in layout units (min is always fixed or 0).
+    value: i32 = 0,
+    /// For .minmax only: the max track sizing function.
+    max_kind: Kind = .auto,
+    /// For .minmax only: the max value (same encoding as value).
+    max_value: i32 = 0,
+    /// The unit of a length `value` / `max_value` as specified: `.em` / `.rem` hold the
+    /// number as written (f32 bits) until `resolveFontRelative` (CSS Values 4 §6.1).
+    value_unit: LengthUnit = .units,
+    max_value_unit: LengthUnit = .units,
+
+    pub const LengthUnit = enum(u2) { units, em, rem };
+
+    pub fn initFontRelative(unit: LengthUnit, number: f32) GridTrackSize {
+        return .{ .kind = .fixed, .value = @bitCast(number), .value_unit = unit };
+    }
+
+    /// The track size with font-relative lengths in layout units.
+    pub fn resolveFontRelative(self: GridTrackSize, font_size_px: f32, root_font_size_px: f32) GridTrackSize {
+        var out = self;
+        out.value = resolveValue(self.value, self.value_unit, font_size_px, root_font_size_px);
+        out.value_unit = .units;
+        out.max_value = resolveValue(self.max_value, self.max_value_unit, font_size_px, root_font_size_px);
+        out.max_value_unit = .units;
+        return out;
+    }
+
+    fn resolveValue(value: i32, unit: LengthUnit, font_size_px: f32, root_font_size_px: f32) i32 {
+        const zss_math = @import("../zss.zig").math;
+        const number: f32 = @bitCast(value);
+        const px = switch (unit) {
+            .units => return value,
+            .em => number * font_size_px,
+            .rem => number * root_font_size_px,
+        };
+        const upp: f32 = @floatFromInt(zss_math.units_per_pixel);
+        return zss_math.unitsFromFloat(@import("calc.zig").clampPx(px) * upp);
+    }
+
+    pub const Kind = enum(u8) {
+        auto,
+        fixed,
+        fr,
+        min_content,
+        max_content,
+        /// minmax() function. min is in value (fixed units), max described by max_kind/max_value.
+        minmax,
+    };
+
+    pub fn initFixed(units: i32) GridTrackSize {
+        return .{ .kind = .fixed, .value = units };
+    }
+
+    pub fn initFr(fraction: f32) GridTrackSize {
+        return .{ .kind = .fr, .value = @bitCast(fraction) };
+    }
+
+    /// minmax(fixed_min, fr_max) — covers Wikipedia's `minmax(0, 1fr)` pattern.
+    pub fn initMinmaxFixedFr(min_units: i32, max_fr: f32) GridTrackSize {
+        return .{
+            .kind = .minmax,
+            .value = min_units,
+            .max_kind = .fr,
+            .max_value = @bitCast(max_fr),
+        };
+    }
+
+    pub fn frValue(self: GridTrackSize) f32 {
+        return @bitCast(self.value);
+    }
+
+    pub fn maxFrValue(self: GridTrackSize) f32 {
+        return @bitCast(self.max_value);
+    }
+};
+
+/// Grid track list for one dimension (columns or rows).
+pub const GridTrackList = struct {
+    tracks: [MAX_GRID_TRACKS]GridTrackSize = @splat(.{}),
+    count: u8 = 0,
+
+    pub fn resolveFontRelative(self: GridTrackList, font_size_px: f32, root_font_size_px: f32) GridTrackList {
+        var out = self;
+        for (out.tracks[0..out.count]) |*t| t.* = t.resolveFontRelative(font_size_px, root_font_size_px);
+        return out;
+    }
+};
+
+/// A named grid area entry: maps a name hash to a rectangular region.
+pub const GridAreaEntry = struct {
+    /// FNV-1a hash of the area name.
+    name_hash: u32 = 0,
+    row_start: u8 = 0,
+    row_end: u8 = 0,
+    col_start: u8 = 0,
+    col_end: u8 = 0,
+};
+
+/// Named grid areas for a grid container.
+pub const GridAreas = struct {
+    entries: [MAX_GRID_AREAS]GridAreaEntry = @splat(.{}),
+    count: u8 = 0,
+
+    /// Look up an area by name hash. Returns row/col bounds or null.
+    pub fn findArea(self: *const GridAreas, name_hash: u32) ?GridAreaEntry {
+        if (name_hash == 0) return null;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.name_hash == name_hash) return entry;
+        }
+        return null;
+    }
+};
+
+/// Grid placement for a child element (grid-area property).
+/// Stores the FNV-1a hash of the area name (0 = auto-placement).
+pub const GridAreaPlacement = u32;
+
+/// FNV-1a hash for grid area name strings.
+pub fn gridAreaNameHash(name: []const u8) u32 {
+    var h: u32 = 2166136261;
+    for (name) |byte| {
+        h ^= byte;
+        h *%= 16777619;
+    }
+    return h;
+}
+
+pub const Clear = enum {
+    left,
+    right,
+    both,
+    none,
+};
+
+/// A math-function value: a node of the Environment's calc table, and the
+/// element's and the root element's font sizes for its `em` and `rem` terms (0
+/// until computed: `resolveEm`).
+pub const Calc = struct {
+    id: @import("calc.zig").Id,
+    font_size: f32,
+    root_font_size: f32,
+};
+
+pub const LengthPercentageAuto = union(enum) {
+    px: f32,
+    em: f32,
+    /// A multiple of the root element's font size (CSS Values 4 §6.1.1).
+    rem: f32,
+    percentage: Percentage,
+    /// A math function that did not fold (CSS Values 4 §10).
+    calc: Calc,
+    auto,
+
+    /// Resolve em and rem to px using the element's and the root's computed
+    /// font size. After resolution, .em and .rem are unreachable.
+    pub fn resolveEm(self: LengthPercentageAuto, font_size_px: f32, root_font_size_px: f32) LengthPercentageAuto {
+        return switch (self) {
+            .em => |v| .{ .px = v * font_size_px },
+            .rem => |v| .{ .px = v * root_font_size_px },
+            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            else => self,
+        };
+    }
+};
+
+pub const Size = LengthPercentageAuto;
+pub const Margin = LengthPercentageAuto;
+pub const Inset = LengthPercentageAuto;
+
+pub const LengthPercentage = union(enum) {
+    px: f32,
+    em: f32,
+    /// A multiple of the root element's font size (CSS Values 4 §6.1.1).
+    rem: f32,
+    percentage: Percentage,
+    /// A math function that did not fold (CSS Values 4 §10).
+    calc: Calc,
+
+    pub fn resolveEm(self: LengthPercentage, font_size_px: f32, root_font_size_px: f32) LengthPercentage {
+        return switch (self) {
+            .em => |v| .{ .px = v * font_size_px },
+            .rem => |v| .{ .px = v * root_font_size_px },
+            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            else => self,
+        };
+    }
+};
+
+pub const MinSize = LengthPercentage;
+pub const Padding = LengthPercentage;
+
+pub const MaxSize = union(enum) {
+    px: f32,
+    em: f32,
+    /// A multiple of the root element's font size (CSS Values 4 §6.1.1).
+    rem: f32,
+    percentage: Percentage,
+    /// A math function that did not fold (CSS Values 4 §10).
+    calc: Calc,
+    none,
+
+    pub fn resolveEm(self: MaxSize, font_size_px: f32, root_font_size_px: f32) MaxSize {
+        return switch (self) {
+            .em => |v| .{ .px = v * font_size_px },
+            .rem => |v| .{ .px = v * root_font_size_px },
+            .calc => |c| .{ .calc = .{ .id = c.id, .font_size = font_size_px, .root_font_size = root_font_size_px } },
+            else => self,
+        };
+    }
+};
+
+pub const BorderWidth = union(enum) {
+    px: f32,
+    /// Font-relative lengths (CSS Values 4 §6.1), resolved to px for the computed value.
+    em: f32,
+    rem: f32,
+    thin,
+    medium,
+    thick,
+
+    pub fn resolveEm(self: BorderWidth, font_size_px: f32, root_font_size_px: f32) BorderWidth {
+        return switch (self) {
+            .em => |v| .{ .px = v * font_size_px },
+            .rem => |v| .{ .px = v * root_font_size_px },
+            else => self,
+        };
+    }
+};
+
+pub const BorderRadius = union(enum) {
+    px: f32,
+    /// Font-relative lengths (CSS Values 4 §6.1), resolved to px for the computed value.
+    em: f32,
+    rem: f32,
+
+    pub fn resolveEm(self: BorderRadius, font_size_px: f32, root_font_size_px: f32) BorderRadius {
+        return switch (self) {
+            .px => self,
+            .em => |v| .{ .px = v * font_size_px },
+            .rem => |v| .{ .px = v * root_font_size_px },
+        };
+    }
+
+    /// The length as written, for the sign check of the parser.
+    pub fn number(self: BorderRadius) f32 {
+        return switch (self) {
+            inline else => |v| v,
+        };
+    }
+};
+pub const BorderStyle = enum {
+    none,
+    hidden,
+    dotted,
+    dashed,
+    solid,
+    double,
+    groove,
+    ridge,
+    inset,
+    outset,
+};
+
+pub const Color = union(enum) {
+    rgba: u32,
+    current_color,
+    transparent,
+
+    pub const black = Color{ .rgba = 0xff };
+};
+
+/// A `linear-gradient()` or `repeating-linear-gradient()` (CSS Images 3 §3.1, §3.5;
+/// two positions on a stop and color hints from CSS Images 4 §3.5.1). Kept by the
+/// environment (`Environment.internGradient`); a value refers to it by pointer.
+pub const Gradient = struct {
+    pub const Horizontal = enum { none, left, right };
+    pub const Vertical = enum { none, top, bottom };
+    pub const Direction = union(enum) {
+        /// Degrees: 0 points up, 90 to the right.
+        angle: f32,
+        /// `to <side-or-corner>`; never both `none`.
+        to: struct { x: Horizontal, y: Vertical },
+    };
+    /// Along the gradient line; a percentage is a fraction of its length.
+    pub const Offset = union(enum) { px: f32, em: f32, rem: f32, percentage: f32 };
+    /// A color stop, or a color hint (`color == null`, the position is set).
+    pub const Stop = struct { color: ?Color, position: ?Offset };
+
+    repeating: bool,
+    direction: Direction,
+    stops: []const Stop,
+
+    pub const to_bottom = Direction{ .to = .{ .x = .none, .y = .bottom } };
+};
+
+pub const BackgroundImage = union(enum) {
+    image: zss.Images.Handle,
+    url: zss.Environment.UrlId,
+    gradient: *const Gradient,
+    none,
+};
+
+pub const BackgroundRepeat = struct {
+    pub const Style = enum { repeat, no_repeat, space, round };
+
+    x: Style = .repeat,
+    y: Style = .repeat,
+};
+
+pub const BackgroundAttachment = enum {
+    scroll,
+    fixed,
+    local,
+};
+
+pub const BackgroundPosition = struct {
+    pub const Side = enum { start, end, center };
+    pub const Offset = union(enum) {
+        px: f32,
+        percentage: Percentage,
+    };
+
+    // TODO: Make this a tagged union instead
+    pub const SideOffset = struct {
+        /// `.start` corresponds to left (x-axis) and top (y-axis)
+        /// `.end` corresponds to right (x-axis) and bottom (y-axis)
+        /// `.center` corresponds to center (either axis), and will cause `offset` to be ignored during layout
+        side: Side,
+        offset: Offset,
+    };
+
+    x: SideOffset,
+    y: SideOffset,
+};
+
+pub const BackgroundClip = enum {
+    border_box,
+    padding_box,
+    content_box,
+};
+
+pub const BackgroundOrigin = enum {
+    border_box,
+    padding_box,
+    content_box,
+};
+
+pub const BackgroundSize = union(enum) {
+    pub const SizeType = union(enum) {
+        px: f32,
+        percentage: Percentage,
+        auto,
+    };
+
+    size: struct {
+        width: SizeType,
+        height: SizeType,
+    },
+    contain,
+    cover,
+};
+
+pub const Font = enum {
+    default,
+    none,
+};
+
+pub const Opacity = f32;
+
+
+/// Font-size value: px (absolute) or em (relative to parent's font-size).
+/// CSS Fonts 4 §2.5 font-size. The computed value is always `.px`.
+pub const FontSize = union(enum) {
+    /// An absolute length (px, pt, vw, ...), already in px.
+    px: f32,
+    /// A multiple of the parent's font size (`em`, and `%` / 100).
+    em: f32,
+    /// A multiple of the root element's font size.
+    rem: f32,
+    /// <absolute-size>: 0 = xx-small ... 3 = medium ... 7 = xxx-large.
+    keyword: u3,
+    larger,
+    smaller,
+
+    /// Extract the px value of a computed font size.
+    pub fn px_val(self: FontSize) f32 {
+        return switch (self) {
+            .px => |v| v,
+            else => unreachable,
+        };
+    }
+};
+
+/// What a computed font size was derived from, needed to recompute it when
+/// the generic family switches to or from `monospace` (Blink's
+/// FontBuilder::CheckForGenericFamilyChange; Chrome's default fixed-pitch
+/// font size is 13px against 16px).
+pub const FontSizeInfo = struct {
+    /// 1 + the <absolute-size> keyword it came from, 0 for none.
+    keyword: u4 = 4,
+    /// Derived from an absolute length (directly or through `em`/`%` of
+    /// an absolute size); such sizes never change with the family.
+    absolute: bool = false,
+};
+
+/// CSS font-weight. Authors use numeric weights (300 for light, 500 for
+/// medium, etc.) almost as often as the keywords. Representing it as an enum
+/// of every value would bloat the type — store the numeric weight and convert
+/// keywords at parse time (100=thin, 400=normal, 700=bold, 900=black, etc.).
+/// The renderer still maps this to its two-font-face slab (regular/bold) using
+/// a CSS-spec threshold: weight < 600 → regular, >= 600 → bold.
+pub const FontWeight = enum(u16) {
+    // Kept for backwards-compat with existing match arms in the codebase.
+    normal = 400,
+    bold = 700,
+    /// Relative weights (CSS Fonts 4 §2.2), resolved against the inherited
+    /// weight when the font is computed; never a computed value.
+    bolder = 1001,
+    lighter = 1002,
+    _,
+
+    pub fn isBold(self: FontWeight) bool {
+        return @intFromEnum(self) >= 600;
+    }
+};
+
+pub const FontStyle = enum {
+    normal,
+    italic,
+    oblique,
+};
+/// The computed font-family: the list as specified (CSS Fonts 4 §2.1), an
+/// id of its serialization interned in the Environment
+/// (`Environment.internFontFamilyList`). `.initial` is the UA's standard font.
+pub const FontFamilyList = enum(u32) { initial = 0, _ };
+
+/// The families the element's text takes its glyphs from, in `font-family` order
+/// (CSS Fonts 4 §5.3 cluster matching): every @font-face family of the list, up to and
+/// including the first other available family (installed or generic) — an id of the
+/// list interned in the Environment (`Environment.internFontChain`). `.initial` is the
+/// UA's standard font alone.
+pub const FontChain = enum(u32) { initial = 0, _ };
+
+/// The computed value of one `animation-*` longhand (CSS Animations 1 §4): a
+/// comma-separated list, held as the id of its serialization interned in the
+/// Environment (`Environment.internAnimationValue`); `.initial` is the
+/// property's initial value. The lists of the eight longhands are coordinated
+/// by whoever runs the animations (the host), per §4.2.
+pub const AnimationValue = enum(u32) { initial = 0, _ };
+
+/// The family used for the element's text: the first available family of
+/// its font-family list.
+pub const FontFamily = union(enum) {
+    sans_serif,
+    serif,
+    monospace,
+    system_ui,
+    /// Index into the custom font registry (populated by @font-face rules).
+    custom: u8,
+};
+
+/// The custom family (an index into the custom font registry) the element's
+/// font-family list names before the family it resolved to, whose font is not loaded
+/// yet (`Environment.custom_fonts_pending`): the text uses the fallback until it is in,
+/// and is invisible during the face's block period (CSS Fonts 4 §4.4). `none`: the
+/// resolved family is the first available one.
+pub const FontFamilyPending = enum(u8) { none = 255, _ };
+
+pub const TextDecoration = enum {
+    none,
+    underline,
+    overline,
+    line_through,
+};
+
+pub const TextTransform = enum {
+    none,
+    uppercase,
+    lowercase,
+    capitalize,
+};
+
+/// CSS-UI-3 §8.1 `cursor` keywords (the `url()` form is not supported;
+/// a declaration using it fails to parse and is dropped).
+pub const Cursor = enum {
+    auto,
+    default,
+    none,
+    context_menu,
+    help,
+    pointer,
+    progress,
+    wait,
+    cell,
+    crosshair,
+    text,
+    vertical_text,
+    alias,
+    copy,
+    move,
+    no_drop,
+    not_allowed,
+    grab,
+    grabbing,
+    e_resize,
+    n_resize,
+    ne_resize,
+    nw_resize,
+    s_resize,
+    se_resize,
+    sw_resize,
+    w_resize,
+    ew_resize,
+    ns_resize,
+    nesw_resize,
+    nwse_resize,
+    col_resize,
+    row_resize,
+    all_scroll,
+    zoom_in,
+    zoom_out,
+};
+
+pub const TextAlign = enum {
+    /// The initial value (CSS-TEXT-3 §7.1): the line-start side — `left`
+    /// in the only direction zss lays out (ltr).
+    start,
+    end,
+    left,
+    right,
+    center,
+    justify,
+    /// Legacy values (HTML `align`, `<center>`): align inline content like
+    /// left/right/center and also align block-level children whose inline
+    /// margins are not auto (Blink LayoutBox::ComputeInlineDirectionMargins).
+    @"-webkit-left",
+    @"-webkit-right",
+    @"-webkit-center",
+};
+
+/// CSS 2.1 §10.8.1 `vertical-align`.
+pub const VerticalAlign = union(enum) {
+    baseline,
+    sub,
+    super,
+    text_top,
+    text_bottom,
+    middle,
+    top,
+    bottom,
+    /// <length>: raise by this many px (negative lowers).
+    px: f32,
+    em: f32,
+    /// A multiple of the root element's font size (CSS Values 4 §6.1.1).
+    rem: f32,
+    /// <percentage> of the element's line-height (50 = 50%).
+    percentage: Percentage,
+};
+
+/// CSS UI 4 §6.2 `user-select`. Treated as inherited (see groups.zig): the used value of `auto`
+/// is taken from the parent, which the consumers resolve by walking to the nearest
+/// ancestor-or-self whose computed value is not `auto`.
+pub const UserSelect = enum { auto, text, none, all, contain };
+
+/// CSS UI 4 §7.2 / SVG 2 `pointer-events` (inherited). `none`: the element is never the
+/// target of pointer events — hit testing passes through it. The SVG-only keywords
+/// (`visiblePainted`, `all`, ...) behave as `auto` on a CSS box.
+pub const PointerEvents = enum { auto, none, visible_painted, visible_fill, visible_stroke, visible, painted, fill, stroke, bounding_box, all };
+
+pub const Visibility = enum {
+    visible,
+    hidden,
+    collapse,
+};
+
+/// CSS border-spacing: stored as layout units (4 units = 1px).
+/// CSS 2.1 §17.6 `border-collapse` (inherited).
+pub const BorderCollapse = enum { separate, collapse };
+
+/// CSS 2.1 §17.6.1 `border-spacing: <length> <length>?` — horizontal, then
+/// vertical (one value sets both). Layout units.
+/// Specified: lengths as written; computed (StyleComputer.computeFont): px.
+pub const BorderSpacing = struct {
+    h: Length,
+    v: Length,
+
+    /// The computed spacing in layout units (Blink LayoutUnit: truncated).
+    pub fn units(self: BorderSpacing) [2]@import("../zss.zig").math.Unit {
+        const upp: f32 = @floatFromInt(@import("../zss.zig").math.units_per_pixel);
+        return .{
+            @import("../zss.zig").math.unitsFromFloat(self.h.px * upp),
+            @import("../zss.zig").math.unitsFromFloat(self.v.px * upp),
+        };
+    }
+};
+
+/// line-height (CSS 2.1 §10.8.1, CSS Inline 3).
+pub const LineHeight = union(enum) {
+    normal,
+    /// A multiple of the element's font size; inherits as the number.
+    number: f32,
+    /// An absolute length, in CSS px (kept unrounded, as Chrome does; layout
+    /// rounds it to layout units).
+    length: f32,
+    /// An `em` length or a percentage, as a multiple of the element's own
+    /// font size. Specified only: computed to a `length`
+    /// (StyleComputer.computeFont), so descendants inherit the length.
+    em: f32,
+    /// A `rem` length, as a multiple of the root element's font size.
+    /// Specified only, like `em`.
+    rem: f32,
+};
+
+/// CSS content property for generated content (::before/::after).
+/// Drives box generation in insertPseudoElement: .normal/.none suppress generation,
+/// .empty_string creates a leaf block (clearfix), .string creates an IFC with shaped text.
+pub const Content = union(enum) {
+    /// Default: no generated content (for real elements)
+    normal,
+    /// Explicitly suppresses generation
+    none,
+    /// content: '' — the clearfix pattern (empty block, typically with clear:both)
+    empty_string,
+    /// content: 'text' — generates an inline formatting context with shaped text.
+    /// TextId indexes into Environment.texts; resolved at layout time via env.getText().
+    string: @import("../zss.zig").Environment.TextId,
+};

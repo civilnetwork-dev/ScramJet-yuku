@@ -1,0 +1,28 @@
+{
+	"$schema": "./node_modules/oxfmt/configuration_schema.json",
+	"printWidth": 80,
+	"tabWidth": 2,
+	"useTabs": true,
+	"semi": true,
+	"singleQuote": false,
+	"trailingComma": "es5",
+	"ignorePatterns": [
+		"dist/**",
+		"zig/**",
+		"zig-out/**",
+		".zig-cache/**",
+		"node_modules/**",
+		".serena/**",
+		"bun.lock",
+		"tests/runway/src/tests/wpt/vendored/**",
+		"src/core/shared/htmlparser/Tokenizer.ts",
+		"src/core/shared/htmlparser/Parser.ts",
+		"src/core/shared/htmlparser/decode*.ts",
+		"tests/core/htmlparser/Tokenizer.spec.ts",
+		"tests/core/htmlparser/Parser.spec.ts",
+		"tests/core/htmlparser/Parser.events.spec.ts",
+		"tests/core/htmlparser/Documents.spec.ts",
+		"tests/core/htmlparser/__fixtures__/**",
+		"tests/core/htmlparser/__snapshots__/**"
+	]
+}

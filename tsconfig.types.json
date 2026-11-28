@@ -1,0 +1,34 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"rootDir": "./src",
+		"declaration": true,
+		"emitDeclarationOnly": true,
+		"declarationDir": "./dist/types",
+		"outDir": "./dist/types",
+		"removeComments": false,
+		"noEmit": false,
+		"noEmitOnError": false,
+		"types": ["@types/serviceworker", "@types/trusted-types", "@types/node"]
+	},
+	"include": [
+		"src/core/index.ts",
+		"src/core/global.d.ts",
+		"src/core/typesEntry.ts",
+		"src/core/client/modules.d.ts",
+		"src/controller/index.ts",
+		"src/controller/typesEntry.ts",
+		"src/utils/index.ts",
+		"src/utils/typesEntry.ts",
+		"src/rpc/index.ts"
+	],
+	"exclude": [
+		"**/*.test.ts",
+		"**/*.spec.ts",
+		"node_modules",
+		"dist",
+		"src/core/client/entry.ts",
+		"src/core/client/dom/**",
+		"src/core/client/shared/**"
+	]
+}

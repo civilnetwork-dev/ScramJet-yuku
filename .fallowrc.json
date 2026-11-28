@@ -1,0 +1,27 @@
+{
+	"$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json",
+	"entry": [
+		"src/controller/inject.ts",
+		"src/controller/sw.ts",
+		"src/workers/rewrite.worker.ts",
+		"src/utils/index.ts",
+		"src/core/log.ts",
+		"src/core/client/dom/**/*.ts",
+		"src/core/client/shared/**/*.ts",
+		"src/core/client/worker/**/*.ts",
+		"rolldown.config.ts",
+		"vitest.config.ts",
+		"tools/fix-declarations.ts",
+		"tests/**/*.{test,spec}.{ts,mjs}"
+	],
+	"ignoreBinaries": ["zig"],
+	"ignoreDependencies": [
+		"@mercuryworkshop/epoxy-transport",
+		"@mercuryworkshop/libcurl-transport",
+		"@mercuryworkshop/wisp-js",
+		"istanbul-lib-coverage",
+		"v8-to-istanbul",
+		"ws"
+	],
+	"ignorePatterns": ["zig/**", ".zig-cache/**", "tests/runway/**"]
+}

@@ -1,11 +1,22 @@
 {
 	"compilerOptions": {
-		"module": "nodenext",
-		"moduleResolution": "nodenext",
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "Bundler",
+		"rootDir": ".",
+		"strict": false,
+		"skipLibCheck": true,
 		"noEmit": true,
-		"allowImportingTsExtensions": true,
-		"lib": ["ES2022", "dom", "dom.iterable"],
-		"target": "ES2022"
+		"experimentalDecorators": false,
+		"lib": ["ES2022", "DOM", "DOM.Iterable", "WebWorker"],
+		"types": ["@types/serviceworker", "@types/trusted-types", "@types/node"],
+		"paths": {
+			"@rewriters/*": ["./src/core/shared/rewriters/*"],
+			"@client/*": ["./src/core/client/*"],
+			"@zig/*": ["./src/zig/*"],
+			"@/*": ["./src/core/*"]
+		}
 	},
-	"include": ["devserver.ts", "devlib.ts"]
+	"include": ["src", "tests", "rolldown.config.ts", "vitest.config.ts"],
+	"exclude": ["node_modules", "dist", "zig", "tests/runway"]
 }

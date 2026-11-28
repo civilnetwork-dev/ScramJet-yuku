@@ -1,7 +1,12 @@
 node_modules
 dist
-packages/core/rewriter/target
-packages/core/rewriter/wasm/out
-packages/core/rewriter/*.js
-packages/core/README.md
-packages/runway/coverage
+zig-out
+.zig-cache
+zig/zig-out
+zig/.zig-cache
+zig/packages/bench/.cache
+.fallow
+.serena
+debug.log
+tests/runway/coverage
+bench-results
