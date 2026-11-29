@@ -120,6 +120,10 @@ interface ParentNode {
 interface Element {
 	setHTML(html: string, options?: SetHTMLOptions): void;
 	setHTMLUnsafe(html: string, options?: SetHTMLUnsafeOptions): void;
+	/** A scoped view transition, Chrome's; lib.dom has only the document's. */
+	startViewTransition(
+		callbackOptions?: ViewTransitionUpdateCallback | StartViewTransitionOptions
+	): ViewTransition;
 }
 interface ShadowRoot {
 	setHTML(html: string, options?: SetHTMLOptions): void;
