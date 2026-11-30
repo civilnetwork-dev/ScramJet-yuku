@@ -190,14 +190,28 @@
 		},
 	};
 
+	// a load counts only when the frame holds the fixture: a load event from
+	// any other document (a proxy's error page, an interstitial) is no time
+	const fixtureTitles = { article: "An article", many: "200 subresources", corpus: "script corpus" };
+	function expectFixture(loader, fixture) {
+		const doc = loader.doc();
+		if (doc?.title !== fixtureTitles[fixture])
+			throw new Error(
+				`${fixture}: the load event came from "${doc?.title}" (${doc?.URL}), not the fixture: ` +
+					(doc?.body?.innerText ?? "").replace(/\s+/g, " ").slice(0, 400)
+			);
+	}
+
 	const scenarios = {
 		async fixtures() {
 			const [loader] = await contenders[contender](1);
 			for (const fixture of ["article", "many", "corpus"]) {
 				// cold load (warms connection + proxy runtime; HTML is no-cache)
 				await loader.go(`${target}/fixtures/${fixture}.html?warm`, 120000);
+				expectFixture(loader, fixture);
 				for (let i = 0; i < repeats; i++) {
 					const ms = await loader.go(`${target}/fixtures/${fixture}.html?r=${i}`, 120000);
+					expectFixture(loader, fixture);
 					await result({ fixture, ms });
 				}
 			}
@@ -208,6 +222,7 @@
 		async "first-visit"() {
 			const [loader] = await contenders[contender](1);
 			await loader.go(`${target}/fixtures/article.html?first`);
+			expectFixture(loader, "article");
 			await result({ fixture: "article", ms: performance.now() });
 		},
 

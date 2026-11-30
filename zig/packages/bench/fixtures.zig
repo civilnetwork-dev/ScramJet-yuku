@@ -91,13 +91,19 @@ const spa_js =
     \\addEventListener("popstate", () => render(new URLSearchParams(location.search).get("page")));
     \\addEventListener("load", async () => {
     \\  const navigations = 20;
-    \\  const t0 = performance.now();
+    \\  let work = 0;
     \\  for (let n = 1; n <= navigations; n++) {
+    \\    const t = performance.now();
     \\    history.pushState({ n }, "", `?page=${n}`);
     \\    render(new URLSearchParams(location.search).get("page"));
+    \\    // force the layout the render causes, so it is timed with it
+    \\    void view.offsetHeight;
+    \\    work += performance.now() - t;
+    \\    // paint between navigations as a real app would, untimed: the wait is
+    \\    // the display's frame period, the same with or without a proxy
     \\    await new Promise((r) => requestAnimationFrame(() => r()));
     \\  }
-    \\  document.title = "done:" + ((performance.now() - t0) / navigations).toFixed(3);
+    \\  document.title = "done:" + (work / navigations).toFixed(3);
     \\});
 ;
 
