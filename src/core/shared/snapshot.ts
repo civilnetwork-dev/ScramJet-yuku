@@ -528,6 +528,15 @@ export type Wrapped<T> = T extends abstract new (...args: any) => any
 			readonly [WrappedBrand]: T;
 		};
 
+/**
+ * `makeWrap`'s clone of each prototype level above the one it wraps, shared
+ * by every wrapper whose chain passes it: every one of them reaches
+ * `Object.prototype`, and every constructor's statics `Function.prototype`,
+ * which were cloned again for each. Declared ahead of the calls below, which
+ * run as the module loads.
+ */
+const ancestorClones = new globalThis.WeakMap<object, object>();
+
 export const _URL = makeWrap(globalThis.URL);
 export type _URL = Wrapped<URL>;
 export const _Headers = makeWrap(globalThis.Headers);
@@ -561,6 +570,11 @@ export function makeWrap<T extends object>(source: T): Wrapped<T> {
 		const descriptors: PropertyDescriptorMap = {};
 
 		for (const key of Object.getOwnPropertyNames(obj)) {
+			// shortcut: reading this one makes V8 build the whole Temporal API,
+			// some 0.3 ms a realm, and nothing here turns a Date into Temporal.
+			// Drop the skip if a wrapped Date ever needs it
+			if (obj === globalThis.Date.prototype && key === "toTemporalInstant")
+				continue;
 			descriptors[key] = Object.getOwnPropertyDescriptor(obj, key)!;
 		}
 		for (const sym of Object.getOwnPropertySymbols(obj)) {
@@ -574,9 +588,21 @@ export function makeWrap<T extends object>(source: T): Wrapped<T> {
 		if (obj === null) return null;
 		const proto = Object.getPrototypeOf(obj);
 		// The chain ends at null (root), otherwise recursively clone up the chain
-		const clonedProto = clonePrototypeChain(proto);
+		const clonedProto = cloneAncestor(proto);
 		// Clone current object's own props and set prototype to cloned parent
 		const clone = Object.create(clonedProto, getAllPropertyDescriptors(obj));
+		return clone;
+	}
+
+	// the same for a level above the wrapped one, once per realm. Not the
+	// wrapped level itself: a constructor's gets its own `constructor`
+	function cloneAncestor(obj: object | null): object | null {
+		if (obj === null) return null;
+		let clone = ancestorClones.get(obj);
+		if (!clone) {
+			clone = clonePrototypeChain(obj)!;
+			ancestorClones.set(obj, clone);
+		}
 		return clone;
 	}
 
@@ -586,7 +612,7 @@ export function makeWrap<T extends object>(source: T): Wrapped<T> {
 
 	// Actually clone the source itself (including own properties)
 	const wrapped = Object.create(
-		clonePrototypeChain(Object.getPrototypeOf(source)),
+		cloneAncestor(Object.getPrototypeOf(source)),
 		getAllPropertyDescriptors(source)
 	);
 
@@ -631,7 +657,7 @@ export function makeWrap<T extends object>(source: T): Wrapped<T> {
 		Object.defineProperties(wrapper, statics);
 		Object.setPrototypeOf(
 			wrapper,
-			clonePrototypeChain(Object.getPrototypeOf(ctor))
+			cloneAncestor(Object.getPrototypeOf(ctor))
 		);
 
 		return wrapper;

@@ -19,8 +19,8 @@ import {
 	_Map,
 	_WeakMap,
 	drain,
-	Array_includes,
 } from "@/shared/snapshot";
+import { EVENT_HANDLER_INTERFACES } from "@client/eventHandlerInterfaces";
 
 export default function (client: ScramjetClient, self: Self) {
 	const handlers = {
@@ -654,7 +654,8 @@ export default function (client: ScramjetClient, self: Self) {
 		});
 	}
 
-	// every object carrying an `on<type>` for a type we rewrite.
+	// every object carrying an `on<type>` for a type we rewrite: the global,
+	// and the prototypes `EVENT_HANDLER_INTERFACES` names.
 	//
 	// less the interfaces scramjet fakes outright. A fake WebSocket is an
 	// EventTarget wearing `WebSocket.prototype`, so its `onmessage` is not a
@@ -663,18 +664,14 @@ export default function (client: ScramjetClient, self: Self) {
 	// Trapping it here first (this module loads ahead of that one) took the
 	// member out from under it, and every `ws.onmessage = fn` then hit the
 	// native setter on a non-WebSocket and threw "Illegal invocation".
-	const synthetic = ["WebSocket"];
-
 	const ontargets = (): object[] => {
 		const found: object[] = [self.self];
 
-		for (const name of drain(Object_getOwnPropertyNames(self))) {
-			if (Array_includes(synthetic, name)) continue;
+		for (const name of drain(EVENT_HANDLER_INTERFACES)) {
+			const ctor = self[name];
+			if (typeof ctor !== "function") continue;
 
-			const descriptor = Object_getOwnPropertyDescriptor(self, name);
-			if (!descriptor || typeof descriptor.value !== "function") continue;
-
-			const proto = descriptor.value.prototype;
+			const proto = ctor.prototype;
 			if (proto) found[found.length] = proto;
 		}
 

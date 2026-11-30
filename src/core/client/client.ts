@@ -45,6 +45,8 @@ import {
 	Reflect_ownKeys,
 	Reflect_apply,
 	Reflect_construct,
+	Reflect_get,
+	Reflect_set,
 	Object_getOwnPropertyDescriptor,
 	Object_defineProperty,
 	Object_defineProperties,
@@ -349,12 +351,11 @@ function findBox(global: Window, seen: Window[]): SingletonBox | null {
  *     none of Window's IDL members - so `super.origin` is a type error.
  *     `Document.parseHTMLUnsafe` reads fine as `super.parseHTMLUnsafe` because
  *     it genuinely is a static in lib.dom; nothing on the global is.
- *   - `Intercept` builds the fake `super` object from the global's *own*
- *     descriptors only. WebIDL puts a [Global] interface's members on the
- *     global object itself, and Blink does that for a window - but a worker's
- *     go on `WorkerGlobalScope.prototype`, which is not walked. So in a worker
- *     `super.x` is `undefined` and silently does nothing, which is the worse
- *     of the two failures.
+ *   - `Intercept` builds the fake `super` object from `saveNatives`' snapshot
+ *     of the global, which holds only the own members it lists eagerly, over
+ *     the snapshotted prototype chain. Any other own member of the global is
+ *     `undefined` there and silently does nothing, which is the worse of the
+ *     two failures.
  *
  * `client.native.window` has neither problem: `saveNatives` builds it by
  * walking the whole prototype chain, and passing `this` keeps the receiver the
@@ -528,6 +529,58 @@ export class ScramjetClient {
 		Object_setPrototypeOf(own, parentSnap);
 		cache.set(proto, own);
 		return own;
+	}
+
+	/**
+	 * What `super.x` in an `Intercept` handler resolves against: one object
+	 * per native snapshot level per client, shared by every handler whose
+	 * interface inherits it - an element's handlers all reach
+	 * `Element.prototype`'s members through one object - which takes each
+	 * member from the level's snapshot record the first time `super` looks it
+	 * up. Copying every member of every level up front cost each document some
+	 * 2 ms, nearly all of it for members no handler reads: the levels every
+	 * page reaches - `Element`, `Node`, `Document`, the global - are the
+	 * largest. A miss falls through to a stand-in prototype that copies the
+	 * member in, so after one lookup it is an ordinary own property. Snapshot
+	 * records are never written after they are built, so a copy never goes
+	 * stale.
+	 */
+	private fakeProtos = new _WeakMap<object, object>();
+	private fakeProto(snap: Record<string, PropertyDescriptor>): object {
+		// as `protoSnapCache`: a client made without its constructor has none yet
+		let cache = this.fakeProtos;
+		if (!cache) {
+			cache = new _WeakMap();
+			this.fakeProtos = cache;
+		}
+		const cached = cache.get(snap);
+		if (cached) return cached;
+
+		// `snap[key]` walks the records up to their null root, so it is the
+		// descriptor `super.key` would have found on the native chain
+		const copy = (key: string | symbol) => {
+			const desc = snap[key as string];
+			if (desc) Object_defineProperty(fake, key, desc);
+
+			return desc;
+		};
+		// `super` only ever gets and sets
+		const fake = Object_create(
+			new Proxy(Object_create(null), {
+				get: (_, key, receiver) =>
+					copy(key) ? Reflect_get(fake, key, receiver) : undefined,
+				set: (_, key, value, receiver) =>
+					Reflect_set(
+						copy(key) ? fake : Object_create(null),
+						key,
+						value,
+						receiver
+					),
+			})
+		);
+		cache.set(snap, fake);
+
+		return fake;
 	}
 
 	private ensureNative(
@@ -1761,37 +1814,9 @@ return { apply, construct };
 		// async brand check for the promise-only interfaces, and a build-time
 		// failure rather than a runtime one.
 
-		// create a fake parent prototype for the handler, so that `super.method()` calls resolve to the native store versions
-		const fakePrototype = {};
+		// a fake parent prototype for the handler, so that `super.method()` calls resolve to the native store versions
 		const stored = this.ensureNative(classname);
-		if (stored) {
-			const chain: Record<string, PropertyDescriptor>[] = [];
-			let cur: any = stored;
-			while (cur) {
-				chain[chain.length] = cur;
-				cur = Object_getPrototypeOf(cur);
-			}
-			for (let i = chain.length - 1; i >= 0; i--) {
-				Object_defineProperties(fakePrototype, chain[i]);
-			}
-		}
-		Object_setPrototypeOf(handler.prototype, fakePrototype);
-
-		// a static `super.x()` must reach the native, not whatever is installed
-		// on the live constructor now: a layer put on a static before this
-		// (an embedder's, before hook) is the slot's own callable, and calling
-		// that from the slot's base would come straight back in
-		const fakeStatics = {};
-		const statics = Object_getOwnPropertyDescriptors(baseclass);
-		const staticSlots = this.slots.get(baseclass);
-		if (staticSlots) {
-			for (const key of drain(Reflect_ownKeys(statics))) {
-				const slot = staticSlots.get(key);
-				if (slot) statics[key as any] = slot.native;
-			}
-		}
-		Object_defineProperties(fakeStatics, statics);
-		Object_setPrototypeOf(handler, fakeStatics);
+		Object_setPrototypeOf(handler.prototype, stored ? this.fakeProto(stored) : {});
 
 		/**
 		 * One half of `Intercept`'s implementation of a member, as the
@@ -1951,6 +1976,43 @@ return { apply, construct };
 			if (isConstructorMember(classDesc.value)) continue;
 			writePrototypeField(prop, baseclass.prototype, classDesc, true);
 		}
+
+		// a static `super.x()` must reach the native, not whatever is installed
+		// on the live constructor now: a layer put on a static before this
+		// (an embedder's, before hook) is the slot's own callable, and calling
+		// that from the slot's base would come straight back in.
+		//
+		// A `GlobalScope` handler's statics are the global's members, and the
+		// native snapshot of the global is `stored`, already built for the
+		// instance side above. Copying the global's every own property for it
+		// instead cost each document a few milliseconds per global handler, the
+		// first of them also forcing Blink to create every lazy interface object.
+		//
+		// Only a static member can reach `super` through the class itself, and
+		// most handlers declare none, so they get no fake statics at all
+		let declaresStatics = false;
+		for (const prop of drain(Reflect_ownKeys(staticDescs))) {
+			if (!isClassMetadata(prop, staticDescs[prop], true)) declaresStatics = true;
+		}
+		if (declaresStatics) {
+			let fakeStatics: object;
+			if (isglobal) {
+				fakeStatics = stored ? this.fakeProto(stored) : {};
+			} else {
+				fakeStatics = {};
+				const statics = Object_getOwnPropertyDescriptors(baseclass);
+				const staticSlots = this.slots.get(baseclass);
+				if (staticSlots) {
+					for (const key of drain(Reflect_ownKeys(statics))) {
+						const slot = staticSlots.get(key);
+						if (slot) statics[key as any] = slot.native;
+					}
+				}
+				Object_defineProperties(fakeStatics, statics);
+			}
+			Object_setPrototypeOf(handler, fakeStatics);
+		}
+
 		for (const prop of drain(Reflect_ownKeys(staticDescs))) {
 			const handlerDesc = staticDescs[prop];
 			if (isClassMetadata(prop, handlerDesc, true)) continue;

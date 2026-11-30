@@ -207,12 +207,18 @@ export default function (client: ScramjetClient, self: Self) {
 			// `new Function` are that frame too - the script that evaluated them
 			// is below it
 			const self = rawCallSites(3)?.[2];
-			const hash = self && self.getScriptHash?.();
+			if (!self) return;
 
 			// its hash is the key a later stack walk looks it up by, and nothing
 			// had to be written into the source - or shown to the page - to get
-			// it there
-			if (hash) client.box.scripthashes[hash] = scriptId;
+			// it there. Not taken here: V8 hashes the whole source for it, some
+			// 70 ms for a 10 MB bundle, on the thread about to run the script,
+			// and most scripts are never looked up
+			const pending = client.box.pendingscripts;
+			pending[pending.length] = [self, scriptId];
+			// kept frames keep their scripts alive, so a page that evals
+			// without ever needing a lookup has them hashed in batches
+			if (pending.length >= PENDING_LIMIT) hashPending(client);
 		},
 		enumerable: false,
 		writable: false,
@@ -230,12 +236,37 @@ export function realmForFrame(
 ): ScriptRealm | null {
 	try {
 		const hash = frame.getScriptHash?.();
-		const scriptId = hash && client.box.scripthashes[hash];
-		return scriptId ? (client.box.scriptrealms[scriptId] ?? null) : null;
+		if (!hash) return null;
+		const box = client.box;
+		let scriptId = box.scripthashes[hash];
+		if (!scriptId && box.pendingscripts.length) {
+			hashPending(client);
+			scriptId = box.scripthashes[hash];
+		}
+		return scriptId ? (box.scriptrealms[scriptId] ?? null) : null;
 	} catch {
 		// Not a usable V8 CallSite.
 		return null;
 	}
+}
+
+/** how many `pst` registrations may wait for their hash, see `pendingscripts` */
+const PENDING_LIMIT = 256;
+
+/** Index every waiting `pst` registration by its script's hash. */
+function hashPending(client: ScramjetClient) {
+	const box = client.box;
+	const pending = box.pendingscripts;
+	for (let i = 0; i < pending.length; i++) {
+		const entry = pending[i];
+		try {
+			const hash = entry[0].getScriptHash?.();
+			if (hash) box.scripthashes[hash] = entry[1];
+		} catch {
+			// Not a usable V8 CallSite.
+		}
+	}
+	pending.length = 0;
 }
 
 /**
