@@ -30,6 +30,7 @@
 
 import {
 	_WeakMap,
+	_Map,
 	ArrayBuffer_isView,
 	ArrayBuffer_prototype_byteLength,
 	BigInt,
@@ -964,6 +965,17 @@ const IDL_MULTIWORD_PRIMITIVES = [
 const idlPassthrough: IDLCoerce = (value) => value;
 
 /**
+ * Each declared argument parsed once per brand checker: of the ~420 the
+ * client's interceptors declare, some 60 are distinct - most are a bare
+ * `DOMString` or `USVString` - and every document parsed each one again. A
+ * parameter is never written after it is made, so members share it.
+ */
+const parsedArguments = new _WeakMap() as WeakMap<
+	IDLBrandChecker,
+	Map<string, IDLParameter>
+>;
+
+/**
  * Compile a declared IDL argument list into a validator.
  *
  * Compile once when the member is installed, never per call — the result
@@ -987,8 +999,17 @@ export function compileIDLValidator(
 	// count is just the position of the last non-optional
 	let required = 0;
 
+	let parsed = parsedArguments.get(box);
+	if (!parsed) {
+		parsed = new _Map();
+		parsedArguments.set(box, parsed);
+	}
 	for (let i = 0; i < idl.length; i++) {
-		const param = parseIDLArgument(box, idl[i]);
+		let param = parsed.get(idl[i]);
+		if (!param) {
+			param = parseIDLArgument(box, idl[i]);
+			parsed.set(idl[i], param);
+		}
 		params[i] = param;
 		if (!param.optional && !param.variadic) required = i + 1;
 	}

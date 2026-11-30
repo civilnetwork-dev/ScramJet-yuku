@@ -230,7 +230,7 @@ export default class Tokenizer {
         this.decodeEntities = decodeEntities;
         this.recognizeSelfClosing = recognizeSelfClosing;
         this.entityDecoder = new EntityDecoder(
-            xmlMode ? xmlDecodeTree : htmlDecodeTree,
+            xmlMode ? xmlDecodeTree() : htmlDecodeTree(),
             (cp, consumed) => this.emitCodePoint(cp, consumed),
         );
     }

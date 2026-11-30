@@ -2,6 +2,7 @@ import { IncrementalHtmlRewriter } from "@/shared";
 import type { ScramjetClient } from "./client";
 import { SourceMaps } from "./shared/sourcemaps";
 import { ScriptRealm } from "./shared/incumbency";
+import type { CallSite } from "@/shared/incumbency";
 import {
 	Object_getOwnPropertyDescriptor,
 	_WeakMap,
@@ -179,6 +180,13 @@ export class SingletonBox {
 
 	/** `pst` mode's index into {@link scriptrealms}: script source hash -> registration ID */
 	scripthashes: Record<string, string> = {};
+
+	/**
+	 * `pst` registrations not yet in {@link scripthashes}: each script's own
+	 * top frame and registration ID. Hashing a script reads all of its source,
+	 * so it waits for a lookup that needs it - see `realmForFrame`
+	 */
+	pendingscripts: [CallSite, string][] = [];
 
 	/**
 	 * `stamp` and `lazystamp` mode's incumbent: the realm of the innermost
